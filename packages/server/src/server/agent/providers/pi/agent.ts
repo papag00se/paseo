@@ -1609,11 +1609,7 @@ export class PiRpcAgentSession implements AgentSession {
   }
 
   private async runPiTreeExtensionCommand(targetId: string): Promise<unknown> {
-    const requestId = randomUUID();
-    const resultPromise = this.waitForExtensionResult(requestId);
-    const payload = Buffer.from(JSON.stringify({ targetId, requestId })).toString("base64url");
-    await this.runtimeSession.prompt(`/${PASEO_PI_TREE_EXTENSION_COMMAND} ${payload}`);
-    return await resultPromise;
+    return await this.runExtensionCommand(PASEO_PI_TREE_EXTENSION_COMMAND, { targetId });
   }
 
   async canStopRuntime(): Promise<boolean> {
@@ -1960,11 +1956,30 @@ export class PiRpcAgentSession implements AgentSession {
   }
 
   private async requestEntryCapture(reason: string): Promise<void> {
+    await this.runExtensionCommand(PASEO_PI_CAPTURE_EXTENSION_COMMAND, { reason });
+  }
+
+  // Pi rejects the command prompt without ever running the extension (for
+  // example when a launch guard refuses it). Drop the pending result then, or
+  // its timeout later rejects a promise nobody awaits and crashes the daemon.
+  private async runExtensionCommand(
+    command: string,
+    fields: Record<string, unknown>,
+  ): Promise<unknown> {
     const requestId = randomUUID();
     const resultPromise = this.waitForExtensionResult(requestId);
-    const payload = Buffer.from(JSON.stringify({ requestId, reason })).toString("base64url");
-    await this.runtimeSession.prompt(`/${PASEO_PI_CAPTURE_EXTENSION_COMMAND} ${payload}`);
-    await resultPromise;
+    const payload = Buffer.from(JSON.stringify({ ...fields, requestId })).toString("base64url");
+    try {
+      await this.runtimeSession.prompt(`/${command} ${payload}`);
+    } catch (error) {
+      resultPromise.catch(() => {});
+      this.rejectExtensionResult(
+        requestId,
+        error instanceof Error ? error : new Error(String(error)),
+      );
+      throw error;
+    }
+    return await resultPromise;
   }
 
   private waitForExtensionResult(requestId: string): Promise<unknown> {
