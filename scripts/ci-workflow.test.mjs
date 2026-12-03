@@ -4,10 +4,13 @@ import { matchesGlob, relative as relativePath } from "node:path";
 import test from "node:test";
 import { parse as parseYaml } from "yaml";
 
+import { PUBLISH_WORKSPACES } from "./publish-release-packages.mjs";
+
 const repoRoot = new URL("../", import.meta.url);
 const ciWorkflowPath = new URL(".github/workflows/ci.yml", repoRoot);
 const dockerWorkflowPath = new URL(".github/workflows/docker.yml", repoRoot);
 const nixWorkflowPath = new URL(".github/workflows/nix.yml", repoRoot);
+const desktopPackagesWorkflowPath = new URL(".github/workflows/desktop-packages.yml", repoRoot);
 const filtersPath = new URL(".github/ci-paths.yml", repoRoot);
 const serverTsconfigPath = new URL("packages/server/tsconfig.server.json", repoRoot);
 const desktopPackagePath = new URL("packages/desktop/package.json", repoRoot);
@@ -211,14 +214,20 @@ test("PR routing declares stable behavior ownership", () => {
       "packages/app/*config.{cjs,js,ts}",
       "packages/app/package.json",
     ],
-    app: ["packages/app/**", "packages/expo-two-way-audio/**"],
+    app: [
+      "packages/app/**",
+      "packages/expo-two-way-audio/**",
+      "packages/react-native-enriched-markdown/**",
+    ],
     sdk: [
       "packages/plugin/**",
       "plugin-examples/**",
       "public-docs/plugins/**",
+      "skills/paseo-plugin/**",
       "packages/client/**",
       "packages/highlight/**",
       "packages/protocol/**",
+      "packages/workflows/**",
     ],
     browser: [
       "packages/server/src/server/agent/provider-snapshot-manager.ts",
@@ -241,9 +250,10 @@ test("PR routing declares stable behavior ownership", () => {
       "packages/app/index.ts",
       "packages/app/*config.{cjs,js,ts}",
       "packages/app/package.json",
+      "packages/react-native-enriched-markdown/**",
     ],
     relay: ["packages/relay/**"],
-    cli: ["packages/cli/**"],
+    cli: ["packages/cli/**", "packages/server/**", "plugins/**"],
   });
 });
 
@@ -320,6 +330,7 @@ test("browser and desktop tests have exclusive, directory-owned suites", () => {
     "packages/app/index.ts",
     "packages/app/*config.{cjs,js,ts}",
     "packages/app/package.json",
+    "packages/react-native-enriched-markdown/**",
   ]);
 });
 
@@ -353,20 +364,22 @@ test("desktop CI selects every Electron overlay without selecting ordinary brows
   }
 });
 
-test("packaging runs on main without allocating pull-request runners", () => {
-  for (const workflowPath of [dockerWorkflowPath, nixWorkflowPath]) {
-    const source = readFileSync(workflowPath, "utf8");
-    const trigger = source.split("jobs:", 1)[0];
-    assert.match(trigger, /push:\s*\n\s+branches: \[main\]/);
-    assert.doesNotMatch(trigger, /pull_request/);
-    assert.doesNotMatch(source, /dorny\/paths-filter/);
-  }
+test("Docker packaging runs on main; Nix packaging PRs build only on Linux", () => {
+  const docker = parseYaml(readFileSync(dockerWorkflowPath, "utf8"));
+  const nix = parseYaml(readFileSync(nixWorkflowPath, "utf8"));
+  assert.deepEqual(docker.on.push.branches, ["main"]);
+  assert.equal(docker.on.pull_request, undefined);
+  assert.deepEqual(nix.on.push.branches, ["main"]);
+  assert.ok(nix.on.pull_request.paths.includes("flake.nix"));
+  assert.equal(nix.jobs.build["runs-on"], "ubuntu-latest");
+  assert.match(nix.jobs["build-desktop-darwin"].if, /github\.event_name != 'pull_request'/);
 });
 
 test("desktop packaging builds main pushes and only the pull requests that touch packaging", () => {
   const source = readFileSync(new URL(".github/workflows/desktop-packages.yml", repoRoot), "utf8");
   const trigger = source.split("jobs:", 1)[0];
-  assert.match(trigger, /push:\s*\n\s+branches: \[main\]/);
+  assert.match(trigger, /push:\s*\n\s+branches: \[main, "release\/\*\*"\]/);
+  assert.match(trigger, /^\s+workflow_dispatch:/m);
   assert.match(trigger, /pull_request:\s*\n\s+paths:/);
   assert.match(trigger, /- "packages\/desktop\/\*\*"/);
   assert.doesNotMatch(source, /dorny\/paths-filter/);

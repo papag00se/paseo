@@ -1,10 +1,9 @@
 import { readFile } from "node:fs/promises";
 import { readPiTranscript, type PiTranscript } from "./transcript.js";
-import { createExternalProcessEnv } from "../../../paseo-env.js";
 import type { ChildProcessWithoutNullStreams } from "node:child_process";
 import type { Logger } from "pino";
 
-import type { ProviderRuntimeSettings } from "../../provider-launch-config.js";
+import { createProviderEnv, type ProviderRuntimeSettings } from "../../provider-launch-config.js";
 import {
   JSONL_RPC_NO_TIMEOUT,
   JsonlRpcProcess,
@@ -58,13 +57,17 @@ export class PiCliRuntime implements PiRuntime {
       runtimeSettings: this.options.runtimeSettings,
       session: input,
     });
-    launch.env = createExternalProcessEnv(globalThis.process.env, launch.env ?? {});
+    launch.env = createProviderEnv({
+      baseEnv: globalThis.process.env,
+      overlays: [launch.env],
+    });
     const [command, ...args] = launch.argv;
     const processLaunch: JsonlRpcLaunch = {
       command,
       args,
       cwd: launch.cwd,
       env: launch.env,
+      wrap: launch.wrap,
     };
     const spawn = this.spawnProcess;
     const processOptions = {
@@ -124,14 +127,14 @@ class PiCliRuntimeSession implements PiRuntimeSession {
     images?: Array<{ type: "image"; data: string; mimeType: string }>,
   ): Promise<PiPromptAck> {
     // Pi acknowledges only after preflight, which can compact a large saved
-    // conversation or execute an extension command. A control-plane deadline
-    // would report failure while that work continues and the prompt later runs.
-    // Process exit and session close still reject the pending request.
+    // conversation or execute an extension command. Process exit and close still reject it.
     const { id: requestId, promise } = this.options.process.startRequest(
       {
         type: "prompt",
         message,
         ...(images?.length ? { images } : {}),
+        // Queue into a run started by Pi before it reports agent_start.
+        streamingBehavior: "followUp",
       },
       JSONL_RPC_NO_TIMEOUT,
     );

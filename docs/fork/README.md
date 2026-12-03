@@ -1,8 +1,16 @@
 # Jesse's Paseo fork
 
-`papag00se/paseo` merges upstream `getpaseo/paseo` 0.16.2 (`v0.16.2`) into the existing fork history. The desktop app in `~/.local/opt/paseo/app` is built from this repo's `main`. Plugins live in their own repos (listed below), not here.
+`papag00se/paseo` is based on upstream `getpaseo/paseo` stable `v0.18.2`. The desktop app in `~/.local/opt/paseo/app` is built from this repo's `main`. Plugins live in their own repos (listed below), not here.
 
-## Share two conversations without sharing a daemon
+## The 0.18.2 merge (2026-12-02)
+
+The release merge uses the previous release tag (`v0.16.2`) as its base; otherwise Git compares the two trees from an older upstream ancestor and reintroduces already resolved changes. Upstream now resolves complete agent IDs without paging; the fork also resolves names and prefixes directly before falling back to the directory. Upstream split the daemon client into a small protocol wrapper and a shared core, so the fork's Momentum, checkout and runtime controls now live in that core. Keep the SDK and server implementations together when upgrading: Agent Retention still needs the fork's `server.paseo`, `delete()` and runtime APIs.
+
+The approved local plugins are checked against an isolated 0.18.2 daemon before the live swap. Role Orchestrator runs on its own: it does not publish Juke profiles or offer Juke completion settings. Juke is not part of this deployment.
+
+## Conversation pairing prototype
+
+The installed Handle Pro `conversation-pair` plugin supersedes the one-conversation prototype below. Its maintained source and setup are in `koralabs/adahandle-internal` on `handle-pro-coordination`, under `paseo-pair/`. Do not use the prototype to start a second listener alongside the plugin.
 
 [`scripts/fork/conversation-pair.mjs`](../../scripts/fork/conversation-pair.mjs) pushes plain text directly into one existing conversation on each workstation. Both agents can initiate or reply. No connected-host registration, polling, shared queue, or daemon restart. The peer gets a delivery acknowledgement, not access to chat history, files, or terminals.
 
@@ -151,7 +159,7 @@ cp -a packages/desktop/release/linux-unpacked ~/.local/opt/paseo/app.new
 
 `~/.local/opt/paseo/swap-in-new-build.sh` is a link to [`scripts/fork/swap-in-new-build.sh`](../../scripts/fork/swap-in-new-build.sh). The CLI `~/.local/bin/paseo` points into the installed app.
 
-`scripts/fork/deploy-with-agent-resume.sh` does all of this unattended: it records the agents that are running, merges `agent` into `main` (aborting cleanly on a conflict), builds, stages and swaps the app, waits for the new daemon, sends each agent that was running "Paseo was restarted for a planned update while you were working. Resume exactly where you left off." (reloading it first if it did not take the message; agents the daemon already resumed are skipped), and checks that every plugin is running. Launch it outside the app so it survives the restart: `systemd-run --user --unit=paseo-deploy --collect ~/src/paseo/scripts/fork/deploy-with-agent-resume.sh`, and follow `/var/tmp/paseo-deploy/deploy.log`. `--dry-run` only records agents, checks the merge and lists plugin status. It does not run `npm ci`; run that first when `package-lock.json` changed. If the new daemon never answers, it restores the previous build and logs which agents were not resumed.
+`scripts/fork/deploy-with-agent-resume.sh` does all of this unattended: it records the agents that are running, merges `agent` into `main` (aborting cleanly on a conflict), builds, stages and swaps the app, waits for the new daemon, sends each agent that was running "Paseo was restarted for a planned update while you were working. Resume exactly where you left off." (reloading it first if it did not take the message; agents the daemon already resumed are skipped), and checks that every plugin is running. Launch it outside the app so it survives the restart: `systemd-run --user --unit=paseo-deploy --collect ~/src/paseo/scripts/fork/deploy-with-agent-resume.sh`, and follow `/var/tmp/paseo-deploy/deploy.log`. `--dry-run` only records agents, checks the merge and lists plugin status. `--staged` installs a verified `app.new` built from the current `agent` branch without rebuilding it. After staging the verified build, record `git rev-parse 'agent^{tree}'` in `app.new/.paseo-build-tree` (it must also match the merged `main` tree). It does not run `npm ci`; run that first when `package-lock.json` changed. If the new daemon never answers, it restores the previous build and logs which agents were not resumed.
 
 The bundled updater still names `getpaseo/paseo`. Installing an upstream update would replace these changes. Rebuild from this repo instead.
 

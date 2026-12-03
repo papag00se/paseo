@@ -6,7 +6,6 @@ import {
   useState,
   type ComponentProps,
   type MouseEvent,
-  type ReactElement,
 } from "react";
 import type {
   CodeBlockRendererProps,
@@ -14,20 +13,17 @@ import type {
   MarkdownRenderers,
 } from "react-native-enriched-markdown";
 import { StyleSheet, withUnistyles } from "react-native-unistyles";
-import { ExternalLink, FolderOpen } from "lucide-react-native";
 import { useFileLink } from "@/assistant-file-links";
-import {
-  ContextMenu,
-  ContextMenuContent,
-  ContextMenuItem,
-  useContextMenu,
-} from "@/components/ui/context-menu";
+import { MARKDOWN_COPY_RECOGNIZED_LINK_ATTRIBUTE } from "@/assistant-selection-copy/markup";
 import { useForgeShorthand } from "@/git/forge-shorthand";
 import { Tooltip, TooltipTrigger, TooltipContent } from "@/components/ui/tooltip";
 import { HighlightedCodeBlock } from "@/components/highlighted-code-block";
 import type { Theme } from "@/styles/theme";
+import { useStableEvent } from "@/hooks/use-stable-event";
+import { useOpenLinkMenu } from "./link-menu";
 import { MermaidFence } from "./fence/mermaid";
-import { markdownLinkSource } from "./source";
+import { isRecognizedLink, markdownLinkSource } from "./source";
+import { WebBlockquote } from "./quote-block.web";
 
 const ThemedCodeBlock = withUnistyles(HighlightedCodeBlock);
 const codeStyle = (theme: Theme) => ({
@@ -46,67 +42,13 @@ function WebCodeBlock({ code, language }: CodeBlockRendererProps) {
 // The library styles links inline, so a stylesheet :hover rule cannot underline them.
 const LINK_HOVER_STYLE = { textDecoration: "underline" } as const;
 
-const mutedColorMapping = (theme: Theme) => ({ color: theme.colors.foregroundMuted });
-const ThemedExternalLink = withUnistyles(ExternalLink);
-const openInEditorLeading = <ThemedExternalLink size={14} uniProps={mutedColorMapping} />;
-const ThemedFolderOpen = withUnistyles(FolderOpen);
-const openParentInEditorLeading = <ThemedFolderOpen size={14} uniProps={mutedColorMapping} />;
-
-// File links keep the library's inline anchor; a right click opens editor actions at the pointer.
-function WebLink(props: LinkRendererProps) {
+function WebLink({ link, anchorProps, children }: LinkRendererProps) {
   const forgeShorthand = useForgeShorthand();
   // A forge reference like `#12` carries its web URL so hover, copy and new-tab opens work.
-  const forgeUrl =
-    props.link.sourceType === "text" ? forgeShorthand?.resolve(props.link.url) : null;
-  const fileLink = useFileLink(
-    forgeUrl
-      ? markdownLinkSource(forgeUrl)
-      : markdownLinkSource(props.link.url, props.link.sourceType),
+  const forgeUrl = link.sourceType === "text" ? forgeShorthand?.resolve(link.url) : null;
+  const { tooltipPath, onHoverIn } = useFileLink(
+    forgeUrl ? markdownLinkSource(forgeUrl) : markdownLinkSource(link.url, link.sourceType),
   );
-  if (!fileLink.target) return <WebLinkAnchor {...props} fileLink={fileLink} forgeUrl={forgeUrl} />;
-  return (
-    <ContextMenu>
-      <WebLinkAnchor {...props} fileLink={fileLink} forgeUrl={forgeUrl} />
-      <ContextMenuContent align="start" width={220}>
-        <ContextMenuItem leading={openInEditorLeading} onSelect={fileLink.onOpenInEditor}>
-          Open in Editor…
-        </ContextMenuItem>
-        <ContextMenuItem
-          leading={openParentInEditorLeading}
-          onSelect={fileLink.onOpenParentInEditor}
-        >
-          Open Parent in Editor…
-        </ContextMenuItem>
-      </ContextMenuContent>
-    </ContextMenu>
-  );
-}
-
-function WebLinkContextMenuOpener({
-  children,
-}: {
-  children: (open: (event: MouseEvent) => void) => ReactElement;
-}) {
-  const menu = useContextMenu();
-  const open = useCallback(
-    (event: MouseEvent) => {
-      event.preventDefault();
-      event.stopPropagation();
-      menu.setAnchorRect({ x: event.pageX, y: event.pageY, width: 0, height: 0 });
-      menu.setOpen(true);
-    },
-    [menu],
-  );
-  return children(open);
-}
-
-function WebLinkAnchor({
-  anchorProps,
-  children,
-  fileLink,
-  forgeUrl,
-}: LinkRendererProps & { fileLink: ReturnType<typeof useFileLink>; forgeUrl: string | null | undefined }) {
-  const { tooltipPath, onHoverIn } = fileLink;
   const tooltip = forgeUrl ?? tooltipPath;
   const [hovered, setHovered] = useState(false);
   const handleMouseEnter = useCallback(() => setHovered(true), []);
@@ -119,22 +61,33 @@ function WebLinkAnchor({
     }),
     [anchorProps.style, hovered],
   );
-  const renderAnchor = (onContextMenu?: (event: MouseEvent) => void) => (
+  // Selection copy pastes a link Paseo recognized as the text the reply showed.
+  const recognized = isRecognizedLink(link);
+  const copyAnchorProps = useMemo(
+    () =>
+      recognized
+        ? { ...anchorProps, [MARKDOWN_COPY_RECOGNIZED_LINK_ATTRIBUTE]: "true" }
+        : anchorProps,
+    [anchorProps, recognized],
+  );
+  const openLinkMenu = useOpenLinkMenu();
+  const handleContextMenu = useStableEvent((event: MouseEvent) => {
+    const point = { x: event.pageX, y: event.pageY };
+    if (!openLinkMenu?.({ url: link.url, sourceType: link.sourceType }, point)) return;
+    event.preventDefault();
+    event.stopPropagation();
+  });
+  const anchor = (
     <a
-      {...anchorProps}
+      {...copyAnchorProps}
       href={forgeUrl ?? anchorProps.href}
       style={anchorStyle}
       onMouseEnter={handleMouseEnter}
       onMouseLeave={handleMouseLeave}
-      onContextMenu={onContextMenu}
+      onContextMenu={handleContextMenu}
     >
       {children}
     </a>
-  );
-  const anchor = fileLink.target ? (
-    <WebLinkContextMenuOpener>{(open) => renderAnchor(open)}</WebLinkContextMenuOpener>
-  ) : (
-    renderAnchor()
   );
   return (
     <Tooltip delayDuration={400}>
@@ -176,4 +129,8 @@ const styles = StyleSheet.create((theme) => ({
   },
 }));
 
-export const WEB_RENDERERS: MarkdownRenderers = { codeBlock: WebCodeBlock, link: WebLink };
+export const WEB_RENDERERS: MarkdownRenderers = {
+  codeBlock: WebCodeBlock,
+  link: WebLink,
+  blockquote: WebBlockquote,
+};

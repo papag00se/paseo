@@ -14,6 +14,7 @@ import React, {
 } from "react";
 import { Pressable, Text, View, type LayoutChangeEvent, type ScrollView } from "react-native";
 import { useFilePanelOpenWithMenu } from "@/file-panels";
+import { useFileTabMenu } from "@/screens/workspace/use-file-tab-menu";
 import {
   CopyX,
   ArrowLeftToLine,
@@ -97,8 +98,6 @@ import {
   useHorizontalScrollBoundary,
 } from "@/components/ui/horizontal-scroll-boundary";
 import { useSessionStore } from "@/stores/session-store";
-import { useWorkspace } from "@/stores/session-store-hooks";
-import { useOpenDirectoryInEditor } from "@/workspace/open-in-editor/directory";
 
 const DROPDOWN_WIDTH = 220;
 const DEFAULT_INLINE_ADD_BUTTON_RESERVED_WIDTH = 36;
@@ -555,7 +554,6 @@ export interface WorkspaceDesktopTabsRowProps {
   onCopyResumeCommand: (agentId: string) => Promise<void> | void;
   onCopyAgentId: (agentId: string) => Promise<void> | void;
   onCopyTerminalId: (terminalId: string) => Promise<void> | void;
-  onCopyFilePath: (path: string) => Promise<void> | void;
   onReloadAgent: (agentId: string) => Promise<void> | void;
   onRenameTab: (tab: WorkspaceTabDescriptor) => void;
   onCloseTabsToLeft: (tabId: string) => Promise<void> | void;
@@ -578,10 +576,6 @@ export interface WorkspaceDesktopTabsRowProps {
 
 interface ResolvedWorkspaceDesktopTabsRowProps extends Omit<WorkspaceDesktopTabsRowProps, "tabs"> {
   tabs: ResolvedWorkspaceDesktopTabRowItem[];
-  openFileInEditor: ((path: string) => void) | null;
-  openInEditorLabel: string | null;
-  openFileParentInEditor: ((path: string) => void) | null;
-  openParentInEditorLabel: string | null;
 }
 
 interface WorkspaceDesktopTabPresentationSlotProps {
@@ -788,6 +782,12 @@ function TabChip({
     { serverId, workspaceId, tabId: tab.tabId },
     contextMenuTestId,
   );
+  const fileMenu = useFileTabMenu({
+    serverId,
+    workspaceId,
+    tab,
+    testIDBase: contextMenuTestId,
+  });
   const middleClickRef = useMiddleClickClose(
     useCallback(() => void onCloseTab(tab.tabId), [onCloseTab, tab.tabId]),
   );
@@ -973,6 +973,9 @@ function TabChip({
         >
           {menuEntries.map((entry) => {
             if (entry.kind === "separator") return <ContextMenuSeparator key={entry.key} />;
+            if (entry.kind === "file-actions") {
+              return <Fragment key={entry.key}>{fileMenu}</Fragment>;
+            }
             if (entry.kind === "file-panel-open-with") {
               return <Fragment key={entry.key}>{openWith.trigger}</Fragment>;
             }
@@ -1026,22 +1029,6 @@ export function useWorkspaceNewTabKeyboardAction({
 }
 
 export function WorkspaceDesktopTabsRow(props: WorkspaceDesktopTabsRowProps) {
-  const workspace = useWorkspace(props.normalizedServerId, props.normalizedWorkspaceId);
-  const openInEditor = useOpenDirectoryInEditor({
-    serverId: props.normalizedServerId,
-    workspaceDirectory: workspace?.workspaceDirectory ?? "",
-    projectId: workspace?.projectId ?? null,
-  });
-  const openFileInEditor = useCallback(
-    (path: string) => openInEditor?.openFile({ path }),
-    [openInEditor],
-  );
-  const openInEditorLabel = openInEditor ? `Open in ${openInEditor.targetName}` : null;
-  const openFileParentInEditor = useCallback(
-    (path: string) => openInEditor?.openParent(path),
-    [openInEditor],
-  );
-  const openParentInEditorLabel = openInEditor ? `Open parent in ${openInEditor.targetName}` : null;
   const [presentations, setPresentations] = useState(
     () => new Map<string, WorkspaceTabPresentation>(),
   );
@@ -1086,14 +1073,7 @@ export function WorkspaceDesktopTabsRow(props: WorkspaceDesktopTabsRowProps) {
 
   return (
     <>
-      <ResolvedWorkspaceDesktopTabsRow
-        {...props}
-        tabs={resolvedTabs}
-        openFileInEditor={openInEditor ? openFileInEditor : null}
-        openInEditorLabel={openInEditorLabel}
-        openFileParentInEditor={openInEditor ? openFileParentInEditor : null}
-        openParentInEditorLabel={openParentInEditorLabel}
-      />
+      <ResolvedWorkspaceDesktopTabsRow {...props} tabs={resolvedTabs} />
       {props.tabs.map(({ tab }) => (
         <WorkspaceDesktopTabPresentationSlot
           key={`${tab.key}:${tab.kind}`}
@@ -1122,11 +1102,6 @@ function ResolvedWorkspaceDesktopTabsRow({
   onCopyResumeCommand,
   onCopyAgentId,
   onCopyTerminalId,
-  onCopyFilePath,
-  openFileInEditor,
-  openInEditorLabel,
-  openFileParentInEditor,
-  openParentInEditorLabel,
   onReloadAgent,
   onRenameTab,
   onCloseTabsToLeft,
@@ -1212,7 +1187,6 @@ function ResolvedWorkspaceDesktopTabsRow({
       copyResumeCommand: t("workspace.tabs.menu.copyResumeCommand"),
       copyAgentId: t("workspace.tabs.menu.copyAgentId"),
       copyTerminalId: t("workspace.tabs.menu.copyTerminalId"),
-      copyFilePath: t("workspace.tabs.menu.copyFilePath"),
       rename: t("workspace.tabs.menu.rename"),
       closeAbove: t("workspace.tabs.menu.closeAbove"),
       closeBelow: t("workspace.tabs.menu.closeBelow"),
@@ -1386,11 +1360,6 @@ function ResolvedWorkspaceDesktopTabsRow({
           onCopyResumeCommand={onCopyResumeCommand}
           onCopyAgentId={onCopyAgentId}
           onCopyTerminalId={onCopyTerminalId}
-          onCopyFilePath={onCopyFilePath}
-          onOpenFileInEditor={openFileInEditor ?? undefined}
-          openInEditorLabel={openInEditorLabel ?? undefined}
-          onOpenFileParentInEditor={openFileParentInEditor ?? undefined}
-          openParentInEditorLabel={openParentInEditorLabel ?? undefined}
           onReloadAgent={onReloadAgent}
           onRenameTab={onRenameTab}
           onCloseTabsToLeft={onCloseTabsToLeft}
@@ -1423,12 +1392,7 @@ function ResolvedWorkspaceDesktopTabsRow({
       onCloseTabsToRight,
       onCopyAgentId,
       onCopyTerminalId,
-      onCopyFilePath,
       onCopyResumeCommand,
-      openFileInEditor,
-      openInEditorLabel,
-      openFileParentInEditor,
-      openParentInEditorLabel,
       onNavigateTab,
       onReloadAgent,
       onRenameTab,
@@ -1552,11 +1516,6 @@ function ResolvedDesktopTabChip({
   onCopyResumeCommand,
   onCopyAgentId,
   onCopyTerminalId,
-  onCopyFilePath,
-  onOpenFileInEditor,
-  openInEditorLabel,
-  onOpenFileParentInEditor,
-  openParentInEditorLabel,
   onReloadAgent,
   onRenameTab,
   onCloseTabsToLeft,
@@ -1584,11 +1543,6 @@ function ResolvedDesktopTabChip({
   onCopyResumeCommand: (agentId: string) => Promise<void> | void;
   onCopyAgentId: (agentId: string) => Promise<void> | void;
   onCopyTerminalId: (terminalId: string) => Promise<void> | void;
-  onCopyFilePath: (path: string) => Promise<void> | void;
-  onOpenFileInEditor?: (path: string) => Promise<void> | void;
-  openInEditorLabel?: string;
-  onOpenFileParentInEditor?: (path: string) => Promise<void> | void;
-  openParentInEditorLabel?: string;
   onReloadAgent: (agentId: string) => Promise<void> | void;
   onRenameTab: (tab: WorkspaceTabDescriptor) => void;
   onCloseTabsToLeft: (tabId: string) => Promise<void> | void;
@@ -1617,11 +1571,6 @@ function ResolvedDesktopTabChip({
         onCopyResumeCommand,
         onCopyAgentId,
         onCopyTerminalId,
-        onCopyFilePath,
-        onOpenFileInEditor,
-        openInEditorLabel,
-        onOpenFileParentInEditor,
-        openParentInEditorLabel,
         onReloadAgent,
         onRenameTab,
         onCloseTab,
@@ -1639,12 +1588,7 @@ function ResolvedDesktopTabChip({
       onCloseTabsToRight,
       onCopyAgentId,
       onCopyTerminalId,
-      onCopyFilePath,
       onCopyResumeCommand,
-      onOpenFileInEditor,
-      openInEditorLabel,
-      onOpenFileParentInEditor,
-      openParentInEditorLabel,
       labels,
       onReloadAgent,
       onRenameTab,

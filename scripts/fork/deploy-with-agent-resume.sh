@@ -9,6 +9,7 @@
 # Steps: 1 record running and idle-but-open agents -> 2 merge agent into main -> 3 build, stage and
 # swap the app -> 4 wait for the new daemon -> 5 message each agent that was running -> 6 check plugins.
 # --dry-run does step 1, the merge check of step 2 (nothing is merged) and step 6, plus preflight checks.
+# --staged skips compilation and installs a previously verified app.new built from the current agent branch.
 # Exit codes: 0 done, 1 failed after the app was touched or the build failed (see the log), 2 merge
 # conflict (nothing changed), 3 preflight failed (nothing changed).
 set -uo pipefail
@@ -21,7 +22,13 @@ RESUME_MESSAGE="Paseo was restarted for a planned update while you were working.
 DAEMON_WAIT_SECONDS=240
 SETTLE_SECONDS=10
 DRY_RUN=0
-[ "${1:-}" = "--dry-run" ] && DRY_RUN=1
+STAGED=0
+case "${1:-}" in
+  --dry-run) DRY_RUN=1 ;;
+  --staged) STAGED=1 ;;
+  '') ;;
+  *) echo "Usage: $0 [--dry-run|--staged]" >&2; exit 3 ;;
+esac
 
 mkdir -p "$STATE_DIR"
 exec 9>"$STATE_DIR/lock"
@@ -40,8 +47,8 @@ STATE="$STATE_DIR/state.json"
 # ---- step 1: record who is working and who holds an open runtime --------------------------------
 snapshot() { # $1 = file to write
   local raw="$STATE_DIR/ls.json.tmp"
-  paseo ls --json > "$raw" 2>&1 || { log "paseo ls failed: $(head -c 300 "$raw")"; return 1; }
-  python3 - "$raw" "$1" <<'PY'
+  paseo ls -g --background --json > "$raw" 2>&1 || { log "paseo ls failed: $(head -c 300 "$raw")"; return 1; }
+  python3 - "$raw" "$1.tmp" <<'PY'
 import datetime, json, sys
 agents = json.load(open(sys.argv[1]))
 pick = lambda status: [{"id": a["id"], "name": a.get("name")} for a in agents if a.get("status") == status]
@@ -51,6 +58,8 @@ print(f"{len(state['running'])} running, {len(state['idle'])} idle with an open 
 for a in state["running"]:
     print(f"  running: {a['id'][:8]} {a['name']}")
 PY
+  if [ "$?" != 0 ]; then return 1; fi
+  mv -T "$1.tmp" "$1"
 }
 
 log "== Paseo deploy ($(mode)) started =="
@@ -66,9 +75,14 @@ git rev-parse --verify -q main >/dev/null || fail 3 "branch 'main' does not exis
 [ -z "$(git status --porcelain --untracked-files=no)" ] || fail 3 "the working tree has uncommitted changes; commit or stash them first"
 [ -x "$OPT/swap-in-new-build.sh" ] || fail 3 "$OPT/swap-in-new-build.sh is missing"
 [ -d "$OPT/app" ] || fail 3 "$OPT/app is missing"
-if [ "$DRY_RUN" = 0 ]; then
-  [ ! -e "$OPT/app.new" ] || fail 3 "$OPT/app.new already exists (another staged build); inspect it and remove it first"
+if [ "$STAGED" = 1 ]; then
+  [ -x "$OPT/app.new/Paseo" ] || fail 3 "no staged Paseo executable at $OPT/app.new/Paseo"
+  STAGED_TREE=$(<"$OPT/app.new/.paseo-build-tree") || fail 3 "missing staged build tree record"
+  [ "$STAGED_TREE" = "$(git rev-parse 'agent^{tree}')" ] || fail 3 "staged build does not match agent"
+elif [ "$DRY_RUN" = 0 ]; then
+  [ ! -e "$OPT/app.new" ] || fail 3 "$OPT/app.new already exists (another staged build); inspect it before proceeding"
 fi
+EXPECTED_VERSION=$(node -p 'require("./packages/desktop/package.json").version') || fail 3 "cannot read the expected desktop version"
 command -v node >/dev/null && [ "$(node -p 'process.versions.node.split(".")[0]')" -ge 22 ] || fail 3 "node 22 or newer is required for the build (found: $(node -v 2>&1))"
 log "Preflight ok: on '$ORIGINAL_BRANCH', node $(node -v)"
 
@@ -84,6 +98,10 @@ else
     fail 2 "merge conflict. Resolve it on the agent branch (git merge main), then rerun. Nothing was changed."
   fi
   log "Step 2: agent merges into main cleanly ($(git rev-list --count main..agent) commits)"
+fi
+if [ "$STAGED" = 1 ]; then
+  MERGED_TREE=$(git merge-tree --write-tree main agent) || fail 3 "cannot determine the tree to deploy"
+  [ "$STAGED_TREE" = "$MERGED_TREE" ] || fail 3 "staged build does not match the final main tree"
 fi
 
 check_plugins() { # lists plugins; returns 0 when every enabled plugin is running
@@ -126,14 +144,15 @@ else
 fi
 
 # ---- step 3a: build and stage ------------------------------------------------------------------
-log "Step 3: building the desktop app (this takes a while)"
-if ! npm run build:desktop -- --linux dir; then
-  rm -rf "$OPT/app.new"
-  restore_main
-  fail 1 "build failed. The running app was not touched. Fix the build on the agent branch and rerun."
+if [ "$STAGED" = 0 ]; then
+  log "Step 3: building the desktop app (this takes a while)"
+  if ! npm run build:desktop -- --linux dir; then
+    restore_main
+    fail 1 "build failed. The running app was not touched. Fix the build on the agent branch and rerun."
+  fi
+  [ -d packages/desktop/release/linux-unpacked ] || { restore_main; fail 1 "build produced no packages/desktop/release/linux-unpacked"; }
+  cp -a packages/desktop/release/linux-unpacked "$OPT/app.new" || { restore_main; fail 1 "could not stage the build at $OPT/app.new"; }
 fi
-[ -d packages/desktop/release/linux-unpacked ] || { restore_main; fail 1 "build produced no packages/desktop/release/linux-unpacked"; }
-cp -a packages/desktop/release/linux-unpacked "$OPT/app.new" || { rm -rf "$OPT/app.new"; restore_main; fail 1 "could not stage the build at $OPT/app.new"; }
 NEW_MAIN=$(git rev-parse main)
 git checkout -q "$ORIGINAL_BRANCH"
 [ "$ORIGINAL_BRANCH" = agent ] && git merge --ff-only -q main && log "agent fast-forwarded to main"
@@ -157,9 +176,12 @@ rollback() {
 }
 
 wait_for_daemon() {
-  local deadline=$((SECONDS + DAEMON_WAIT_SECONDS))
+  local deadline=$((SECONDS + DAEMON_WAIT_SECONDS)) expected=${1:-} status
   while [ $SECONDS -lt "$deadline" ]; do
-    timeout 15 paseo ls --json >/dev/null 2>&1 && return 0
+    if status=$(timeout 15 paseo daemon status --json 2>/dev/null) &&
+      jq -e --arg expected "$expected" '.connectedDaemon == "reachable" and ($expected == "" or .daemonVersion == $expected)' <<< "$status" >/dev/null; then
+      return 0
+    fi
     sleep 3
   done
   return 1
@@ -172,8 +194,8 @@ fi
 
 # ---- step 4: wait for the new daemon ------------------------------------------------------------
 log "Step 4: waiting up to ${DAEMON_WAIT_SECONDS}s for the new daemon"
-if ! wait_for_daemon; then
-  log "The new daemon did not answer."
+if ! wait_for_daemon "$EXPECTED_VERSION"; then
+  log "The daemon did not answer with version $EXPECTED_VERSION."
   rollback
   wait_for_daemon && log "Previous build is answering" || log "Neither build answers. Start Paseo by hand and check ~/.paseo/daemon.log"
   fail 1 "new build failed to start; rolled back. Agents that were running (listed in $STATE) were NOT resumed. Read ~/.paseo/daemon.log for why."
