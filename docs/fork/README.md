@@ -2,6 +2,40 @@
 
 `papag00se/paseo` merges upstream `getpaseo/paseo` 0.16.2 (`v0.16.2`) into the existing fork history. The desktop app in `~/.local/opt/paseo/app` is built from this repo's `main`. Plugins live in their own repos (listed below), not here.
 
+## Share two conversations without sharing a daemon
+
+[`scripts/fork/conversation-pair.mjs`](../../scripts/fork/conversation-pair.mjs) pushes plain text directly into one existing conversation on each workstation. Both agents can initiate or reply. No connected-host registration, polling, shared queue, or daemon restart. The peer gets a delivery acknowledgement, not access to chat history, files, or terminals.
+
+Run the helper from a built Paseo checkout with Node 22+, OpenSSL, and a local daemon supporting attributed agent messages. Each owner:
+
+1. Pick one existing conversation. Obtain its full agent ID (`PASEO_AGENT_ID` inside that conversation) and the local server ID and listen port (`paseo daemon status --json`). Exchange those IDs. The daemon must be reachable on loopback. The helper uses the ordinary local credential from `PASEO_HOME` (default `~/.paseo`); never give this credential to the peer.
+2. Create a **fresh** directory and identity with `node scripts/fork/conversation-pair.mjs keygen "$HOME/handle-pro-pair"`. Exchange **only** `public.pem`, saved as `peer.pem` in the other person's pair directory. Compare the printed SHA-256 fingerprints over an independent trusted channel (`openssl x509 -in peer.pem -noout -fingerprint -sha256`). Never share `private.pem` or reuse this key for another pair.
+3. Save the following as `pair.json` in that directory. Use the other person's IDs in `peer*`; swap the addresses and ports on the other side. For a two-daemon local exercise, both addresses are `127.0.0.1` and the listeners need different ports. For an owner-approved cross-house trial use the two workstations' actual Tailscale IPv4 addresses; only the **pair listener port** should be reachable by the peer on each side. Tailscale allow rules are additive: check existing wider grants. Do not grant daemon, SSH, or subnet access as part of pairing.
+
+```json
+{
+  "serverId": "YOUR_SERVER_ID",
+  "agentId": "YOUR_AGENT_ID",
+  "peerServerId": "THEIR_SERVER_ID",
+  "peerAgentId": "THEIR_AGENT_ID",
+  "daemonPort": 6767,
+  "listenAddress": "127.0.0.1",
+  "listenPort": 6871,
+  "peerAddress": "127.0.0.1",
+  "peerPort": 6872
+}
+```
+
+4. Start `node scripts/fork/conversation-pair.mjs serve "$HOME/handle-pro-pair"` on each side. Give each selected agent the **absolute** helper and pair-directory paths once. From either conversation, run:
+
+```sh
+printf '%s' 'I am changing checkout. Are you working on identity?' | node /absolute/path/to/paseo/scripts/fork/conversation-pair.mjs send "$HOME/handle-pro-pair"
+```
+
+The recipient gets a native agent message, attributed to the configured peer server and conversation. Reply with the same command from the receiving conversation. A queued receipt does not mean the other agent read the message. No automatic replies or retries; on a lost acknowledgement, check before resending. Both receivers must be running for two-way sends.
+
+**Trust and revocation:** Each receiver accepts one pinned TLS certificate and one exact address pair. It passes only text to its own daemon. A valid peer can still ask the receiving agent to use its existing tools: pair with a trusted collaborator and keep the agent's ordinary permission boundaries. A private key represents the pair, not a sandbox between processes sharing the same OS account; the sender's `PASEO_AGENT_ID` check prevents accidental cross-thread sends. Stop your receiver to cut off incoming messages immediately; retire its pair key and remove `peer.pem` before restarting. Already queued messages are not recalled. Generate fresh keys and verify fingerprints again when changing partners or when the 90-day certificates expire.
+
 ## Preserved fork changes
 
 | Area                 | Commits                                                     | What it does                                                                                                                                                                                                                                                                                                                                                                         |
