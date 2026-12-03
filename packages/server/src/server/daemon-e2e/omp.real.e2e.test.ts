@@ -10,6 +10,7 @@ import pino from "pino";
 import semver from "semver";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import { waitForFinishWatchCleanup } from "../test-utils/finish-watch.js";
 import { afterEach, beforeAll, describe, expect, test } from "vitest";
 
 import type { AgentTimelineItem } from "../agent/agent-sdk-types.js";
@@ -402,7 +403,7 @@ describe("daemon E2E (real OMP)", () => {
   );
 
   test(
-    "an agent-sent idle follow-up starts a turn and notifies its parent",
+    "an agent-sent idle follow-up starts a turn without waking its parent on success",
     async () => {
       const harness = await createHarness();
       const mcp = new Client({ name: "idle-follow-up-test", version: "1.0.0" });
@@ -428,26 +429,12 @@ describe("daemon E2E (real OMP)", () => {
         await expect
           .poll(() => readAssistantText(harness, child.id), { timeout: 30_000 })
           .toContain("MCP_IDLE_FOLLOWUP_OK");
-        await expect
-          .poll(
-            async () => {
-              const items = await timeline(harness.client, parent.id);
-              let notifications = 0;
-              for (const item of items) {
-                if (
-                  item.type === "tool_call" &&
-                  item.name === "agent_finished" &&
-                  item.callId.startsWith("paseo-agent-message:") &&
-                  item.detail.type === "plain_text" &&
-                  item.detail.text?.includes(child.id)
-                )
-                  notifications++;
-              }
-              return notifications;
-            },
-            { timeout: 15_000 },
-          )
-          .toBe(1);
+        await waitForFinishWatchCleanup(harness.daemon, child.id);
+        expect(
+          (await timeline(harness.client, parent.id)).filter(
+            (item) => item.type === "tool_call" && item.name === "agent_finished",
+          ),
+        ).toEqual([]);
       } finally {
         await mcp.close();
         await closeHarness(harness);

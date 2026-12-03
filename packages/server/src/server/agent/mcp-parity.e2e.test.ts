@@ -1,4 +1,5 @@
 import os from "node:os";
+import { waitForFinishWatchCleanup } from "../test-utils/finish-watch.js";
 import path from "node:path";
 import { execSync } from "node:child_process";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
@@ -314,12 +315,12 @@ afterAll(async () => {
 
 describe("Suite A: Core Fixes", () => {
   test.each([
-    { relationship: "detached", reparent: false, notifications: 1 },
-    { relationship: "subagent", reparent: false, notifications: 1 },
-    { relationship: "subagent", reparent: true, notifications: 0 },
+    { relationship: "detached", reparent: false },
+    { relationship: "subagent", reparent: false },
+    { relationship: "subagent", reparent: true },
   ] as const)(
-    "create_agent $relationship (reparent=$reparent) sends $notifications finish notification(s)",
-    async ({ relationship, reparent, notifications }) => {
+    "create_agent $relationship (reparent=$reparent) completes without prompting the caller",
+    async ({ relationship, reparent }) => {
       let releaseChild!: () => void;
       let childReachedGate!: () => void;
       const heldTurn = new Promise<void>((resolve) => {
@@ -395,33 +396,8 @@ describe("Suite A: Core Fixes", () => {
           check: () =>
             daemon.daemon.agentManager.getAgent(childId)?.lifecycle === "idle" ? true : null,
         });
-        if (notifications) {
-          await waitFor({
-            timeoutMs: 10000,
-            label: "caller finish notification",
-            check: () => (callerPrompts.length > 0 ? true : null),
-          });
-          expect(parseAgentMessage(callerPrompts[0]).source).toEqual({
-            kind: "agent-notification",
-            agentId: childId,
-            serverId: daemon.daemon.getServerId(),
-            title: "Notification child",
-            event: "finished",
-          });
-          expect(parseAgentMessage(callerPrompts[0]).text).toContain(
-            "Notification child) finished.",
-          );
-          await waitFor({
-            timeoutMs: 10000,
-            label: "caller notification drained",
-            check: () =>
-              daemon.daemon.agentManager.getAgent(caller.id)?.lifecycle === "idle" ? true : null,
-          });
-        } else {
-          // Allow the terminal event's asynchronous storage reads and notification dispatch to drain.
-          await new Promise((resolve) => setTimeout(resolve, 100));
-        }
-        expect(callerPrompts).toHaveLength(notifications);
+        await waitForFinishWatchCleanup(daemon, childId);
+        expect(callerPrompts).toEqual([]);
       } finally {
         releaseChild();
         await mcp?.close();
@@ -546,7 +522,7 @@ describe("Suite A: Core Fixes", () => {
     { outcome: "finished", prompt: "say done and stop", status: "idle" },
     { outcome: "errored", prompt: "Emit a turn failure", status: "error" },
   ])(
-    "a watched child still reports $outcome after send_agent_prompt",
+    "a watched child only prompts on failure after send_agent_prompt ($outcome)",
     async ({ outcome, prompt, status }) => {
       const childId = await createChildAgent({
         title: "Follow-up child",
@@ -564,36 +540,34 @@ describe("Suite A: Core Fixes", () => {
           prompt,
           notifyOnFinish: true,
         });
-        const notifications = await waitFor({
-          timeoutMs: 10000,
-          label: `${outcome} notification`,
-          check: () => {
-            const items = daemonHandle.daemon.agentManager.getTimeline(parentAgentId).filter(
-              (item) =>
-                item.type === "tool_call" &&
-                item.detail.type === "plain_text" &&
-                item.detail.label === "Follow-up child" &&
-                // Each case creates its own child under the same title and parent.
-                item.detail.text.includes(childId),
-            );
-            return items.length > 0 ? items : null;
-          },
-        });
-        expect(notifications).toEqual([
-          {
-            type: "tool_call",
-            callId: expect.stringMatching(/^paseo-agent-message:/),
-            name: `agent_${outcome}`,
-            status: "completed",
-            error: null,
-            detail: {
-              type: "plain_text",
-              label: "Follow-up child",
-              text: expect.stringContaining(`${childId} (Follow-up child) ${outcome}.`),
-              icon: "bot",
-            },
-          },
-        ]);
+        await waitForFinishWatchCleanup(daemonHandle, childId);
+        const notifications = daemonHandle.daemon.agentManager.getTimeline(parentAgentId).filter(
+          (item) =>
+            item.type === "tool_call" &&
+            item.detail.type === "plain_text" &&
+            item.detail.label === "Follow-up child" &&
+            // Each case creates its own child under the same title and parent.
+            item.detail.text.includes(childId),
+        );
+        expect(notifications).toEqual(
+          status === "idle"
+            ? []
+            : [
+                {
+                  type: "tool_call",
+                  callId: expect.stringMatching(/^paseo-agent-message:/),
+                  name: `agent_${outcome}`,
+                  status: "completed",
+                  error: null,
+                  detail: {
+                    type: "plain_text",
+                    label: "Follow-up child",
+                    text: expect.stringContaining(`${childId} (Follow-up child) ${outcome}.`),
+                    icon: "bot",
+                  },
+                },
+              ],
+        );
         expect(daemonHandle.daemon.agentManager.getAgent(childId)?.lifecycle).toBe(status);
       } finally {
         await archiveAgentIfPresent(childId);
@@ -1441,7 +1415,7 @@ describe("Suite E: Workspace Tools", () => {
     }
   });
 
-  test("a background subagent stays out of default lists, notifies its parent and archives with it", async () => {
+  test("a background subagent stays out of default lists, settles silently and archives with its parent", async () => {
     const callerPrompts: string[] = [];
     const daemon = await createTestPaseoDaemon({
       agentClients: createTestAgentClients({
@@ -1489,16 +1463,8 @@ describe("Suite E: Workspace Tools", () => {
         ),
       ).toContain(childId);
 
-      await waitFor({
-        timeoutMs: 10000,
-        label: "parent finish notification",
-        check: () => (callerPrompts.length > 0 ? true : null),
-      });
-      expect(parseAgentMessage(callerPrompts[0]).source).toMatchObject({
-        kind: "agent-notification",
-        agentId: childId,
-        event: "finished",
-      });
+      await waitForFinishWatchCleanup(daemon, childId);
+      expect(callerPrompts).toEqual([]);
       expect((await client.fetchAgent(childId))?.agent.requiresAttention).toBe(false);
 
       await waitFor({

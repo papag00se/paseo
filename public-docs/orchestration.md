@@ -39,7 +39,7 @@ Enable Paseo tools so agents running inside Paseo can manage agents and workspac
 
 > Use Paseo to launch a second agent to review this branch. Have it report potential bugs without changing files, then summarize its findings.
 
-The worker appears in the **Subagents track** near the composer. Open it to follow the conversation. Your main agent receives a notification when the worker finishes, and you can keep talking while it works.
+The worker appears in the **Subagents track** near the composer. Open it to follow the conversation. In this fork, successful turns do not interrupt your main agent. Ask the worker to send the result back if you want it in the main conversation.
 
 See the [MCP reference](/docs/mcp) for tool configuration and the full catalog. [Orchestration skills](/docs/skills) are optional reusable workflows.
 

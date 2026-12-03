@@ -59,7 +59,7 @@ interface Dependencies extends FinishObservation {
   serverId: string;
   logger: Logger;
   retryDelayMs?: number;
-  /** How long a child with pending work is followed before its last reply is reported. */
+  /** How long to watch pending work for errors and permission requests. */
   followLimitMs?: number;
 }
 export interface FinishRegistration {
@@ -196,14 +196,14 @@ export function createFinishSubscriptions(deps: Dependencies): FinishSubscriptio
     );
     return parent?.agentId !== record.callerAgentId || parent.serverId !== deps.serverId;
   }
-  function reasonFor(result: FinishObservationResult): FinishNotificationReason {
+  function reasonFor(result: FinishObservationResult): FinishNotificationReason | undefined {
     if (result.reason === "host unreachable" || result.reason === "host removed")
       return result.reason;
     if (!result.final) return "is unavailable";
     if (result.final.status === "closed") return "was closed";
     if (result.status === "error") return "errored";
     if (result.status === "permission") return "needs permission";
-    return result.reason ?? "finished";
+    return result.reason;
   }
   async function deliver(
     record: FinishSubscription,
@@ -229,8 +229,6 @@ export function createFinishSubscriptions(deps: Dependencies): FinishSubscriptio
           reason,
           lastAssistantMessage: result?.lastMessage ?? null,
           permissionRequest: request,
-          pendingWork: notice.pendingWork,
-          followLimit: notice.followLimit,
         }),
         source: {
           kind: "agent-notification",

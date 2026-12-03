@@ -7,7 +7,7 @@ import pino from "pino";
 import { beforeAll, beforeEach, describe, expect, test, vi } from "vitest";
 import { z } from "zod";
 
-import { parseAgentMessage } from "../agent/agent-messages/index.js";
+import { waitForFinishWatchCleanup } from "../test-utils/finish-watch.js";
 import { DaemonClient } from "../test-utils/daemon-client.js";
 import { createTestAgentClients } from "../test-utils/fake-agent-client.js";
 import { createTestPaseoDaemon } from "../test-utils/paseo-daemon.js";
@@ -43,7 +43,7 @@ describe("daemon E2E (real claude) - finish notification across a background wak
     if (!canRun) context.skip();
   });
 
-  test("the caller hears the turn that started the task, then the autonomous final reply", async () => {
+  test("the task and its autonomous final reply complete without waking the caller", async () => {
     const logger = pino({ level: "silent" });
     const cwd = mkdtempSync(path.join(tmpdir(), "daemon-real-claude-finish-wake-"));
     const callerPrompts: string[] = [];
@@ -85,26 +85,19 @@ describe("daemon E2E (real claude) - finish notification across a background wak
         ].join(" "),
       });
 
-      await vi.waitFor(() => expect(callerPrompts).toHaveLength(2), {
-        timeout: 360_000,
-        interval: 250,
-      });
-      const [spawned, final] = callerPrompts.map((prompt) => parseAgentMessage(prompt)!);
-      // The turn that replied SPAWNED ends with the background task still running: it reports now
-      // and names the pending work, and the subscription stays until the task wakes the child.
-      for (const notice of [spawned, final])
-        expect(notice.source).toMatchObject({
-          kind: "agent-notification",
-          agentId: childId,
-          event: "finished",
-        });
-      expect(spawned!.text).toContain("Background child) finished.");
-      expect(spawned!.text).toContain("SPAWNED");
-      expect(spawned!.text).toContain("It still has background work that will wake it.");
-      expect(final!.text).not.toContain("It still has");
-      expect(final!.text).toContain(token);
+      for (const reply of ["SPAWNED", token]) {
+        await vi.waitFor(
+          async () =>
+            expect(await daemon.daemon.agentManager.getLastAssistantMessage(childId)).toContain(
+              reply,
+            ),
+          { timeout: 360_000, interval: 250 },
+        );
+        expect(callerPrompts).toEqual([]);
+      }
+      await waitForFinishWatchCleanup(daemon, childId);
       expect(daemon.daemon.agentManager.getAgent(childId)?.lifecycle).toBe("idle");
-      expect(callerPrompts).toHaveLength(2);
+      expect(callerPrompts).toEqual([]);
     } finally {
       await client.close();
       await daemon.close();

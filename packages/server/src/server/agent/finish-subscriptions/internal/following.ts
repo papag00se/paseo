@@ -10,11 +10,7 @@ export type FollowOutcome = FinishObservationResult | typeof FOLLOW_LIMIT;
 /** What the caller is told about one outcome. */
 export interface Notice {
   reason: FinishNotificationReason;
-  result: FinishObservationResult | null;
-  /** The turn ended with this work pending; the watch keeps following the child. */
-  pendingWork?: readonly PendingWork[];
-  /** The follow limit passed while the child still had pending work; the watch ends. */
-  followLimit?: true;
+  result: FinishObservationResult;
 }
 
 /** What one outcome means for the watch: what to tell the caller, and whether to stop watching. */
@@ -32,16 +28,13 @@ interface Options {
   limitMs: number;
   /** Work that will start the child's next turn by itself, read when a turn ends. */
   pendingWork(): readonly PendingWork[];
-  reasonFor(result: FinishObservationResult): FinishNotificationReason;
+  reasonFor(result: FinishObservationResult): FinishNotificationReason | undefined;
 }
 
 /**
  * Separates "the turn ended" from "the child has stopped". A watch waits for its prompt's turn.
- * Each turn end reports `finished` at once. When work that will start the child's next turn is
- * still pending, the notice names that work and the watch follows the child: later turn ends
- * report again, and the child settling with nothing pending, even without another turn, sends the
- * final `finished` and ends the watch. When the follow limit passes first, the caller gets a final
- * `finished` with the child's last reply.
+ * Follow pending work for permission requests and failures. A successful turn never prompts the
+ * caller: in reciprocal delegations the notification itself would start the next turn.
  */
 export function createFollowing(options: Options) {
   let since = options.records
@@ -105,21 +98,17 @@ export function createFollowing(options: Options) {
       wake?.();
     },
     async decide(outcome: FollowOutcome): Promise<Decision> {
-      if (outcome === FOLLOW_LIMIT)
-        return { notice: { reason: "finished", result: latest, followLimit: true }, done: true };
+      if (outcome === FOLLOW_LIMIT) return { done: true };
       latest = outcome;
       const reason = options.reasonFor(outcome);
-      // A permission request is a checkpoint; the caller still hears how the child ends.
-      if (reason !== "finished")
+      // Permission requests are checkpoints, not terminal failures.
+      if (reason)
         return { notice: { reason, result: outcome }, done: reason !== "needs permission" };
       // Before the prompt's turn ends, a work change says nothing about its outcome.
       if (outcome.workChanged && !since) return KEEP_WATCHING;
-      const pendingWork = options.pendingWork();
-      if (!pendingWork.length) return { notice: { reason, result: outcome }, done: true };
+      if (!options.pendingWork().length) return { done: true };
       if (!since) await follow();
-      // Work that changed but is still pending brings no new reply.
-      if (outcome.workChanged) return KEEP_WATCHING;
-      return { notice: { reason, result: outcome, pendingWork }, done: false };
+      return KEEP_WATCHING;
     },
   };
 }
