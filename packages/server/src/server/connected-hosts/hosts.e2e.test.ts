@@ -1811,6 +1811,166 @@ test(
 );
 
 test(
+  "conversation pairs deliver attributed text both ways without granting host access",
+  { timeout: 45000 },
+  async () => {
+    const cli = fileURLToPath(
+      new URL("../../../../../scripts/fork/conversation-pair.mjs", import.meta.url),
+    );
+    const root = await mkdtemp(join(tmpdir(), "conversation-pair-"));
+    cleanup.push(() => rm(root, { recursive: true, force: true }));
+    const sides = await Promise.all(
+      ["jesse", "aaron"].map(async (name) => {
+        const received: string[] = [];
+        const instance = await daemon({
+          agentClients: createTestAgentClients({
+            onStartTurn: (prompt) => {
+              received.push(JSON.stringify(prompt));
+            },
+          }),
+        });
+        const { client, paseo } = await api(instance);
+        const workspace = await paseo.workspaces.create({
+          source: { kind: "directory", path: instance.staticDir },
+        });
+        const create = (title: string) =>
+          workspace.agents.create({ title, config: { provider: "claude/claude-test" } });
+        const agent = await create(name),
+          other = await create("unpaired");
+        const dir = join(root, name);
+        await promisify(execFile)(process.execPath, [cli, "keygen", dir]);
+        return {
+          dir,
+          instance,
+          client,
+          paseo,
+          workspace,
+          agent,
+          other,
+          received,
+          serverId: instance.daemon.getServerId(),
+        };
+      }),
+    );
+    const [a, b] = sides;
+    type Side = (typeof sides)[number];
+    const configure = (local: Side, peer: Side, peerPort: number) =>
+      writeFile(
+        join(local.dir, "pair.json"),
+        JSON.stringify({
+          serverId: local.serverId,
+          agentId: local.agent.id,
+          peerServerId: peer.serverId,
+          peerAgentId: peer.agent.id,
+          daemonPort: local.instance.port,
+          listenAddress: "127.0.0.1",
+          listenPort: 0,
+          peerAddress: "127.0.0.1",
+          peerPort,
+        }),
+      );
+    async function listen(local: Side, peer: Side) {
+      await configure(local, peer, 0);
+      await writeFile(join(local.dir, "peer.pem"), await readFile(join(peer.dir, "public.pem")));
+      const proc = spawn(process.execPath, [cli, "serve", local.dir], {
+        env: { ...process.env, PASEO_HOME: local.instance.paseoHome },
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      let errors = "";
+      proc.stderr.on("data", (chunk) => {
+        errors += chunk;
+      });
+      const stopped = once(proc, "exit");
+      cleanup.push(async () => {
+        proc.kill();
+        await stopped;
+      });
+      const [line] = await Promise.race([
+        once(proc.stdout, "data"),
+        stopped.then(() => {
+          throw new Error(`Peer exited: ${errors}`);
+        }),
+      ]);
+      const match = /Listening on 127\.0\.0\.1:(\d+)/.exec(String(line));
+      if (!match) throw new Error(`Missing listener address: ${line}`);
+      return Number(match[1]);
+    }
+    const [portA, portB] = await Promise.all([listen(a, b), listen(b, a)]);
+    await Promise.all([configure(a, b, portB), configure(b, a, portA)]);
+    async function send(side: Side, text: string, sender = side.agent.id) {
+      const run = promisify(execFile)(process.execPath, [cli, "send", side.dir], {
+        env: { ...process.env, PASEO_AGENT_ID: sender },
+        timeout: 10000,
+      });
+      run.child.stdin!.end(text);
+      return (await run).stdout.trim();
+    }
+    const rows = async (s: Side, id: string) =>
+      (await s.client.fetchAgentTimeline(id)).entries.flatMap(({ item }) =>
+        item.type === "tool_call" && item.agentMessage ? [item.agentMessage] : [],
+      );
+    // Both conversations initiate while idle; the final message is an explicit reply, not a finish callback.
+    await Promise.all([send(a, "I own checkout."), send(b, "I own identity.")]);
+    const delivery = { timeout: 10000 }; // Includes Paseo's two-second per-recipient quiet window.
+    await expect.poll(() => a.received.join(" "), delivery).toContain("I own identity.");
+    await expect.poll(() => b.received.join(" "), delivery).toContain("I own checkout.");
+    expect(await send(b, "Acknowledged checkout.")).toBe("Queued in peer conversation");
+    await expect
+      .poll(
+        async () =>
+          (await rows(a, a.agent.id)).map(({ text, sender }) => [text, sender.id, sender.serverId]),
+        delivery,
+      )
+      .toEqual([
+        ["I own identity.", b.agent.id, b.serverId],
+        ["Acknowledged checkout.", b.agent.id, b.serverId],
+      ]);
+    expect(await rows(b, b.agent.id)).toMatchObject([
+      { text: "I own checkout.", sender: { id: a.agent.id, serverId: a.serverId } },
+    ]);
+    await expect(send(a, "wrong source", a.other.id)).rejects.toThrow(
+      /Not the paired local conversation/,
+    );
+    // Exercise the receiver with the actual authorized peer certificate, not just the sender CLI validation.
+    const { connect } = await import("node:tls");
+    const wire = async (dir: string, body: object) => {
+      const sock = connect({
+        host: "127.0.0.1",
+        port: portB,
+        servername: "conversation-pair.invalid",
+        cert: await readFile(join(dir, "public.pem")),
+        key: await readFile(join(dir, "private.pem")),
+        ca: await readFile(join(b.dir, "public.pem")),
+      });
+      try {
+        await once(sock, "secureConnect");
+        sock.write(JSON.stringify(body) + "\n");
+        let reply = "";
+        for await (const chunk of sock) reply += chunk;
+        return reply.trim();
+      } finally {
+        sock.destroy();
+      }
+    };
+    const pair = [a.serverId, a.agent.id, b.serverId, b.agent.id];
+    for (const op of [
+      { pair: [a.serverId, a.agent.id, b.serverId, b.other.id], text: "wrong target" },
+      { pair: [a.serverId, a.other.id, b.serverId, b.agent.id], text: "wrong sender" },
+      { pair, text: "read another thread", operation: "list_agents" },
+      { pair, text: "open terminal", operation: "create_terminal" },
+    ])
+      expect(await wire(a.dir, op)).toBe('"refused"');
+    const stranger = join(root, "stranger");
+    await promisify(execFile)(process.execPath, [cli, "keygen", stranger]);
+    expect(await wire(stranger, { pair, text: "unpaired certificate" }).catch(() => "")).toBe("");
+    expect(await rows(b, b.other.id)).toEqual([]);
+    expect((await rows(b, b.agent.id)).map((r) => r.text)).toEqual(["I own checkout."]);
+    expect((await b.workspace.terminals.list()).entries).toEqual([]);
+    expect((await b.paseo.hosts.list()).hosts).toEqual([]);
+  },
+);
+
+test(
   "remote agent reports, local CLI sends and automatic completion reach the same recipient",
   { timeout: 30000 },
   async () => {
@@ -1903,7 +2063,7 @@ test(
     // A CLI process can take longer than the two-second quiet window to start.
     // Exercise each delivery across windows; delivery.test.ts owns batching with a clock.
     await expect.poll(() => parentPrompts, { timeout: 10000 }).toHaveLength(1);
-    expect(parentPrompts[0]).toContain("REMOTE_REPORT &lt;ready&gt;");
+    expect(parentPrompts[0]).toMatch(/^REMOTE_REPORT <ready>\n\n<paseo-message /);
 
     const cli = await promisify(execFile)(
       process.execPath,
@@ -1953,17 +2113,24 @@ test(
       })
       .toEqual(["completed", "completed"]);
     const timeline = await origin.client.fetchAgentTimeline(parent.id);
-    const messages = timeline.entries.flatMap((row) =>
-      row.item.type === "tool_call" && row.item.agentMessage ? [row.item.agentMessage] : [],
+    const delivered = timeline.entries.flatMap((row) =>
+      row.item.type === "tool_call" && row.item.callId.startsWith("paseo-agent-message:")
+        ? [row.item]
+        : [],
     );
     expect(
-      messages.map((message) => [message.event, message.sender.id, message.sender.serverId]),
+      delivered.map(({ name, agentMessage, detail }) => [
+        name,
+        agentMessage?.sender.id,
+        agentMessage?.sender.serverId,
+        detail.type === "plain_text" ? detail.label : undefined,
+      ]),
     ).toEqual([
-      ["message", child.id, bId],
-      ["message", parent.id, undefined],
-      ["finished", child.id, bId],
+      ["agent_message", child.id, bId, undefined],
+      ["agent_message", parent.id, undefined, undefined],
+      ["agent_finished", undefined, undefined, "Batch child"],
     ]);
-    expect(messages[0]!.text).toBe("REMOTE_REPORT <ready>");
+    expect(delivered[0]!.agentMessage!.text).toBe("REMOTE_REPORT <ready>");
     expect(timeline.entries.filter((row) => row.item.type === "user_message")).toEqual([]);
 
     const human = await aWorkspace.agents.create({

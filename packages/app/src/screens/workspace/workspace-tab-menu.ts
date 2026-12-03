@@ -9,7 +9,6 @@ export interface WorkspaceTabMenuLabels {
   copyResumeCommand: string;
   copyAgentId: string;
   copyTerminalId: string;
-  copyFilePath: string;
   rename: string;
   closeAbove: string;
   closeBelow: string;
@@ -25,7 +24,6 @@ export const DEFAULT_WORKSPACE_TAB_MENU_LABELS: WorkspaceTabMenuLabels = {
   copyResumeCommand: i18n.t("workspace.tabs.menu.copyResumeCommand"),
   copyAgentId: i18n.t("workspace.tabs.menu.copyAgentId"),
   copyTerminalId: i18n.t("workspace.tabs.menu.copyTerminalId"),
-  copyFilePath: i18n.t("workspace.tabs.menu.copyFilePath"),
   rename: i18n.t("workspace.tabs.menu.rename"),
   closeAbove: i18n.t("workspace.tabs.menu.closeAbove"),
   closeBelow: i18n.t("workspace.tabs.menu.closeBelow"),
@@ -64,6 +62,11 @@ export type WorkspaceTabMenuEntry =
       key: string;
     }
   | {
+      /** Where a file tab's reveal, open, download and copy rows go. */
+      kind: "file-actions";
+      key: string;
+    }
+  | {
       /** Where the file tab's "Open with…" row goes; it renders only for files with several panels. */
       kind: "file-panel-open-with";
       key: string;
@@ -78,11 +81,6 @@ interface BuildWorkspaceTabMenuEntriesInput {
   onCopyResumeCommand: (agentId: string) => Promise<void> | void;
   onCopyAgentId: (agentId: string) => Promise<void> | void;
   onCopyTerminalId: (terminalId: string) => Promise<void> | void;
-  onCopyFilePath: (path: string) => Promise<void> | void;
-  onOpenFileInEditor?: (path: string) => Promise<void> | void;
-  openInEditorLabel?: string;
-  onOpenFileParentInEditor?: (path: string) => Promise<void> | void;
-  openParentInEditorLabel?: string;
   onReloadAgent: (agentId: string) => Promise<void> | void;
   onRenameTab: (tab: WorkspaceTabDescriptor) => void;
   onCloseTab: (tabId: string) => Promise<void> | void;
@@ -99,11 +97,6 @@ interface BuildWorkspaceDesktopTabActionsInput {
   onCopyResumeCommand: (agentId: string) => Promise<void> | void;
   onCopyAgentId: (agentId: string) => Promise<void> | void;
   onCopyTerminalId: (terminalId: string) => Promise<void> | void;
-  onCopyFilePath: (path: string) => Promise<void> | void;
-  onOpenFileInEditor?: (path: string) => Promise<void> | void;
-  openInEditorLabel?: string;
-  onOpenFileParentInEditor?: (path: string) => Promise<void> | void;
-  openParentInEditorLabel?: string;
   onReloadAgent: (agentId: string) => Promise<void> | void;
   onRenameTab: (tab: WorkspaceTabDescriptor) => void;
   onCloseTab: (tabId: string) => Promise<void> | void;
@@ -111,6 +104,28 @@ interface BuildWorkspaceDesktopTabActionsInput {
   onCloseTabsToRight: (tabId: string) => Promise<void> | void;
   onCloseOtherTabs: (tabId: string) => Promise<void> | void;
   labels?: WorkspaceTabMenuLabels;
+}
+
+export function buildFileTabEditorActions(
+  path: string,
+  editor: {
+    targetName: string;
+    openFile: (input: { path: string }) => void;
+    openParent: (path: string) => void;
+  },
+) {
+  return [
+    {
+      key: "open-in-editor",
+      targetName: editor.targetName,
+      onSelect: () => editor.openFile({ path }),
+    },
+    {
+      key: "open-file-parent-in-editor",
+      targetName: editor.targetName,
+      onSelect: () => editor.openParent(path),
+    },
+  ] as const;
 }
 
 export interface WorkspaceDesktopTabActions {
@@ -190,7 +205,6 @@ export function buildWorkspaceTabMenuEntries(
     onCopyResumeCommand,
     onCopyAgentId,
     onCopyTerminalId,
-    onCopyFilePath,
     onReloadAgent,
     onRenameTab,
     onCloseTab,
@@ -245,42 +259,9 @@ export function buildWorkspaceTabMenuEntries(
   }
 
   if (tab.target.kind === "file") {
-    const filePath = tab.target.path;
-    if (input.onOpenFileInEditor && input.openInEditorLabel) {
-      entries.push({
-        kind: "item",
-        key: "open-file-in-editor",
-        label: input.openInEditorLabel,
-        icon: "external-link",
-        testID: `${menuTestIDBase}-open-in-editor`,
-        onSelect: () => {
-          void input.onOpenFileInEditor?.(filePath);
-        },
-      });
-    }
-    if (input.onOpenFileParentInEditor && input.openParentInEditorLabel) {
-      entries.push({
-        kind: "item",
-        key: "open-file-parent-in-editor",
-        label: input.openParentInEditorLabel,
-        icon: "folder-open",
-        testID: `${menuTestIDBase}-open-file-parent-in-editor`,
-        onSelect: () => {
-          void input.onOpenFileParentInEditor?.(filePath);
-        },
-      });
-    }
-    entries.push({
-      kind: "item",
-      key: "copy-file-path",
-      label: labels.copyFilePath,
-      icon: "copy",
-      testID: `${menuTestIDBase}-copy-file-path`,
-      onSelect: () => {
-        void onCopyFilePath(filePath);
-      },
-    });
+    entries.push({ kind: "file-actions", key: "file-actions" });
     entries.push({ kind: "file-panel-open-with", key: "file-panel-open-with" });
+    entries.push({ kind: "separator", key: "file-separator" });
   }
 
   if (tab.target.kind === "agent" || tab.target.kind === "terminal") {
@@ -376,11 +357,6 @@ export function buildWorkspaceDesktopTabActions(
       onCopyResumeCommand: input.onCopyResumeCommand,
       onCopyAgentId: input.onCopyAgentId,
       onCopyTerminalId: input.onCopyTerminalId,
-      onCopyFilePath: input.onCopyFilePath,
-      onOpenFileInEditor: input.onOpenFileInEditor,
-      openInEditorLabel: input.openInEditorLabel,
-      onOpenFileParentInEditor: input.onOpenFileParentInEditor,
-      openParentInEditorLabel: input.openParentInEditorLabel,
       onReloadAgent: input.onReloadAgent,
       onRenameTab: input.onRenameTab,
       onCloseTab: input.onCloseTab,

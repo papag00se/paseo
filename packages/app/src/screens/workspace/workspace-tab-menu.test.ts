@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import {
+  buildFileTabEditorActions,
   buildWorkspaceDesktopTabActions,
   buildWorkspaceTabMenuEntries,
 } from "@/screens/workspace/workspace-tab-menu";
@@ -18,7 +19,6 @@ describe("buildWorkspaceTabMenuEntries", () => {
   it("uses desktop tab ordering labels for desktop menus", () => {
     const onCopyResumeCommand = vi.fn();
     const onCopyAgentId = vi.fn();
-    const onCopyFilePath = vi.fn();
     const onReloadAgent = vi.fn();
     const onRenameTab = vi.fn();
     const onCloseTab = vi.fn();
@@ -35,7 +35,6 @@ describe("buildWorkspaceTabMenuEntries", () => {
       onCopyResumeCommand,
       onCopyAgentId,
       onCopyTerminalId: vi.fn(),
-      onCopyFilePath,
       onReloadAgent,
       onRenameTab,
       onCloseTab,
@@ -66,7 +65,6 @@ describe("buildWorkspaceTabMenuEntries", () => {
       onCopyResumeCommand: vi.fn(),
       onCopyAgentId: vi.fn(),
       onCopyTerminalId: vi.fn(),
-      onCopyFilePath: vi.fn(),
       onReloadAgent: vi.fn(),
       onRenameTab: vi.fn(),
       onCloseTab: vi.fn(),
@@ -102,7 +100,6 @@ describe("buildWorkspaceTabMenuEntries", () => {
       onCopyResumeCommand: vi.fn(),
       onCopyAgentId: vi.fn(),
       onCopyTerminalId: vi.fn(),
-      onCopyFilePath: vi.fn(),
       onReloadAgent: vi.fn(),
       onRenameTab: vi.fn(),
       onCloseTab: vi.fn(),
@@ -131,7 +128,6 @@ describe("buildWorkspaceTabMenuEntries", () => {
       onCopyResumeCommand: vi.fn(),
       onCopyAgentId: vi.fn(),
       onCopyTerminalId: vi.fn(),
-      onCopyFilePath: vi.fn(),
       onReloadAgent: vi.fn(),
       onRenameTab: vi.fn(),
       onCloseTab: vi.fn(),
@@ -161,7 +157,6 @@ describe("buildWorkspaceTabMenuEntries", () => {
       onCopyResumeCommand: vi.fn(),
       onCopyAgentId: vi.fn(),
       onCopyTerminalId: vi.fn(),
-      onCopyFilePath: vi.fn(),
       onReloadAgent: vi.fn(),
       onRenameTab,
       onCloseTab: vi.fn(),
@@ -197,7 +192,6 @@ describe("buildWorkspaceTabMenuEntries", () => {
       onCopyResumeCommand: vi.fn(),
       onCopyAgentId: vi.fn(),
       onCopyTerminalId,
-      onCopyFilePath: vi.fn(),
       onReloadAgent: vi.fn(),
       onRenameTab,
       onCloseTab: vi.fn(),
@@ -231,30 +225,41 @@ describe("buildWorkspaceTabMenuEntries", () => {
     expect(onRenameTab).toHaveBeenCalledWith(terminalTab);
   });
 
-  it("includes external-editor and copy-path actions for file tabs", () => {
-    const onCopyFilePath = vi.fn();
-    const onOpenFileInEditor = vi.fn();
-    const onOpenFileParentInEditor = vi.fn();
-    const fileTab: WorkspaceTabDescriptor = {
-      key: "file_abc",
-      tabId: "file_abc",
-      kind: "file",
-      target: { kind: "file", path: "/some/path.ts", lineStart: 1, lineEnd: 10 },
-    };
+  it("includes external-editor actions for file tabs", () => {
+    const openFile = vi.fn();
+    const openParent = vi.fn();
+    const actions = buildFileTabEditorActions("/some/path.ts", {
+      targetName: "VS Code",
+      openFile,
+      openParent,
+    });
+    expect(actions.map(({ key, targetName }) => ({ key, targetName }))).toEqual([
+      { key: "open-in-editor", targetName: "VS Code" },
+      { key: "open-file-parent-in-editor", targetName: "VS Code" },
+    ]);
+    actions[0].onSelect();
+    actions[1].onSelect();
+    expect(openFile).toHaveBeenCalledOnce();
+    expect(openFile).toHaveBeenCalledWith({ path: "/some/path.ts" });
+    expect(openParent).toHaveBeenCalledOnce();
+    expect(openParent).toHaveBeenCalledWith("/some/path.ts");
+  });
+
+  it("puts a file tab's file actions and Open with ahead of the close actions", () => {
     const entries = buildWorkspaceTabMenuEntries({
       surface: "desktop",
-      tab: fileTab,
+      tab: {
+        key: "file_abc",
+        tabId: "file_abc",
+        kind: "file",
+        target: { kind: "file", path: "/some/path.ts", lineStart: 1, lineEnd: 10 },
+      },
       index: 0,
       tabCount: 1,
       menuTestIDBase: "workspace-tab-context-file_abc",
       onCopyResumeCommand: vi.fn(),
       onCopyAgentId: vi.fn(),
       onCopyTerminalId: vi.fn(),
-      onCopyFilePath,
-      onOpenFileInEditor,
-      openInEditorLabel: "Open in VS Code",
-      onOpenFileParentInEditor,
-      openParentInEditorLabel: "Open parent in VS Code",
       onReloadAgent: vi.fn(),
       onRenameTab: vi.fn(),
       onCloseTab: vi.fn(),
@@ -263,48 +268,15 @@ describe("buildWorkspaceTabMenuEntries", () => {
       onCloseOtherTabs: vi.fn(),
     });
 
-    const labels = entries.filter((entry) => entry.kind === "item").map((entry) => entry.label);
-    expect(labels.slice(0, 3)).toEqual([
-      "Open in VS Code",
-      "Open parent in VS Code",
-      "Copy file path",
+    expect(entries.map((entry) => entry.key)).toEqual([
+      "file-actions",
+      "file-panel-open-with",
+      "file-separator",
+      "close-before",
+      "close-after",
+      "close-others",
+      "close",
     ]);
-    expect(labels).not.toContain("Copy resume command");
-    expect(labels).not.toContain("Copy agent id");
-    expect(labels).not.toContain("Rename");
-    expect(labels).not.toContain("Reload agent");
-
-    const openInEditorEntry = entries.find(
-      (entry) => entry.kind === "item" && entry.key === "open-file-in-editor",
-    );
-    if (!openInEditorEntry || openInEditorEntry.kind !== "item") {
-      throw new Error("Open in editor entry missing");
-    }
-    openInEditorEntry.onSelect();
-    expect(onOpenFileInEditor).toHaveBeenCalledWith("/some/path.ts");
-
-    const openParentEntry = entries.find(
-      (entry) => entry.kind === "item" && entry.key === "open-file-parent-in-editor",
-    );
-    if (!openParentEntry || openParentEntry.kind !== "item") {
-      throw new Error("Open parent in editor entry missing");
-    }
-    openParentEntry.onSelect();
-    expect(onOpenFileParentInEditor).toHaveBeenCalledWith("/some/path.ts");
-    expect(onOpenFileInEditor).toHaveBeenCalledTimes(1);
-
-    const copyFilePathEntry = entries.find(
-      (entry) => entry.kind === "item" && entry.key === "copy-file-path",
-    );
-    if (!copyFilePathEntry || copyFilePathEntry.kind !== "item") {
-      throw new Error("Copy file path entry missing");
-    }
-    copyFilePathEntry.onSelect();
-    expect(onCopyFilePath).toHaveBeenCalledWith("/some/path.ts");
-    expect(entries.find((entry) => entry.kind === "file-panel-open-with")).toEqual({
-      kind: "file-panel-open-with",
-      key: "file-panel-open-with",
-    });
   });
 
   it("uses a Changes close id for the working diff tab", () => {
@@ -324,7 +296,6 @@ describe("buildWorkspaceTabMenuEntries", () => {
       onCopyResumeCommand: vi.fn(),
       onCopyAgentId: vi.fn(),
       onCopyTerminalId: vi.fn(),
-      onCopyFilePath: vi.fn(),
       onReloadAgent: vi.fn(),
       onRenameTab: vi.fn(),
       onCloseTab: vi.fn(),
@@ -335,7 +306,7 @@ describe("buildWorkspaceTabMenuEntries", () => {
 
     expect(actions.closeButtonTestId).toMatch(/^workspace-working-diff-close-/);
     expect(actions.menuEntries).not.toContainEqual(
-      expect.objectContaining({ kind: "item", key: "copy-file-path" }),
+      expect.objectContaining({ kind: "file-actions" }),
     );
   });
 
@@ -355,7 +326,6 @@ describe("buildWorkspaceTabMenuEntries", () => {
       onCopyResumeCommand: vi.fn(),
       onCopyAgentId: vi.fn(),
       onCopyTerminalId: vi.fn(),
-      onCopyFilePath: vi.fn(),
       onReloadAgent: vi.fn(),
       onRenameTab: vi.fn(),
       onCloseTab: vi.fn(),
