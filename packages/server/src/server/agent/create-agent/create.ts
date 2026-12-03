@@ -59,7 +59,7 @@ export interface CreateAgentFromSessionInput {
   kind: "session";
   onAgentReady?: (agent: ManagedAgent) => Promise<void>;
   agentId?: string;
-  /** The agent that asked for this one; it is told when the new agent finishes. */
+  /** The agent that asked for this one; may watch for failures and permission requests. */
   callerAgentId?: string;
   /** Wire configs from older clients can still carry `featureValues`; they are folded on entry. */
   config: AgentSessionConfig & LegacyFeatureValues;

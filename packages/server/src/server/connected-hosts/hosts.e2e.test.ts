@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { waitForFinishWatchCleanup } from "../test-utils/finish-watch.js";
 import pino from "pino";
 import { createTestAgentClients } from "../test-utils/fake-agent-client.js";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
@@ -1549,7 +1550,7 @@ test("cancelling a logical scope during admission settles it and releases its ow
 });
 
 test(
-  "agent MCP discovers hosts, creates children on self and B, and notifies their parent",
+  "agent MCP discovers hosts and reads results on self and B without waking their parent",
   { timeout: 30000 },
   async () => {
     const parentPrompts: string[] = [];
@@ -1623,14 +1624,8 @@ test(
       "paseo.parent-agent-id": parent.id,
       "paseo.parent-server-id": directory.self.serverId,
     });
-    await expect
-      .poll(() => parentPrompts.join("\n"), { timeout: 10000 })
-      .toContain(`Agent ${self.agentId}`);
-    await expect
-      .poll(() => parentPrompts.join("\n"), { timeout: 10000 })
-      .toContain(`Agent ${remote.agentId}`);
-    expect(parentPrompts.join("\n")).toContain(`Server: ${serverId}`);
-    expect(parentPrompts.join("\n")).toContain(`Server: ${directory.self.serverId}`);
+    await waitForFinishWatchCleanup(a);
+    expect(parentPrompts).toEqual([]);
 
     await aClient.createAgent({
       agentId: String(remote.agentId),
@@ -1648,10 +1643,6 @@ test(
       serverId: directory.self.serverId,
       snapshot: { title: "Unrelated equal ID on A" },
     });
-    const beforeFollowup = parentPrompts.filter((prompt) =>
-      prompt.includes(`Agent ${remote.agentId}`),
-    ).length;
-    expect(beforeFollowup).toBe(1);
     expect(
       await call("send_agent_prompt", {
         serverId,
@@ -1659,7 +1650,11 @@ test(
         prompt: "REMOTE_FOLLOWUP_MARKER",
         sessionMode: "full-access",
       }),
-    ).toMatchObject({ success: true, serverId, guidance: expect.stringContaining("notified") });
+    ).toMatchObject({
+      success: true,
+      serverId,
+      guidance: expect.stringContaining("get_agent_activity"),
+    });
     await bApi.client.waitForFinish(String(remote.agentId), 10000);
     expect(await call("get_agent_activity", { serverId, agentId: remote.agentId })).toMatchObject({
       serverId,
@@ -1683,15 +1678,8 @@ test(
         }),
       ]),
     });
-    await expect
-      .poll(
-        () => parentPrompts.filter((prompt) => prompt.includes(`Agent ${remote.agentId}`)).length,
-        { timeout: 10000 },
-      )
-      .toBe(2);
-    expect(
-      parentPrompts.findLast((prompt) => prompt.includes(`Agent ${remote.agentId}`)),
-    ).toContain(`Server: ${serverId}`);
+    await waitForFinishWatchCleanup(a);
+    expect(parentPrompts).toEqual([]);
     expect((await aClient.fetchAgent(String(remote.agentId)))?.agent.lastUserMessageAt).toBeNull();
     expect(JSON.stringify(await aClient.fetchAgentTimeline(String(remote.agentId)))).not.toContain(
       "REMOTE_FOLLOWUP_MARKER",
@@ -1702,9 +1690,6 @@ test(
         serverId: directory.self.serverId,
         snapshot: { title: "Self child" },
       });
-      const previous = parentPrompts.filter((prompt) =>
-        prompt.includes(`Agent ${self.agentId}`),
-      ).length;
       expect(
         await call("send_agent_prompt", {
           ...selector,
@@ -1729,12 +1714,8 @@ test(
           expect.objectContaining({ id: self.agentId, title: "Self child" }),
         ]),
       });
-      await expect
-        .poll(
-          () => parentPrompts.filter((prompt) => prompt.includes(`Agent ${self.agentId}`)).length,
-          { timeout: 10000 },
-        )
-        .toBe(previous + 1);
+      await waitForFinishWatchCleanup(a);
+      expect(parentPrompts).toEqual([]);
     }
   },
 );
@@ -1971,7 +1952,7 @@ test(
 );
 
 test(
-  "remote agent reports, local CLI sends and automatic completion reach the same recipient",
+  "remote agent reports and local CLI sends reach the same recipient without an automatic completion prompt",
   { timeout: 30000 },
   async () => {
     const parentPrompts: string[] = [];
@@ -2103,9 +2084,8 @@ test(
         .sort();
     };
     finishChild.resolve();
-    await expect.poll(() => parentPrompts, { timeout: 10000 }).toHaveLength(3);
-    expect(parentPrompts[2]).toContain('event="finished"');
-    expect(parentPrompts[2]).toContain(`source-agent-id="${child.id}"`);
+    await waitForFinishWatchCleanup(a);
+    expect(parentPrompts).toHaveLength(2);
     await expect
       .poll(receiptStates, {
         timeout: 10000,
@@ -2128,7 +2108,6 @@ test(
     ).toEqual([
       ["agent_message", child.id, bId, undefined],
       ["agent_message", parent.id, undefined, undefined],
-      ["agent_finished", undefined, undefined, "Batch child"],
     ]);
     expect(delivered[0]!.agentMessage!.text).toBe("REMOTE_REPORT <ready>");
     expect(timeline.entries.filter((row) => row.item.type === "user_message")).toEqual([]);
@@ -2286,11 +2265,8 @@ test(
     expect(parentPrompts).toEqual([]);
     expect(await records(restarted.paseoHome)).toHaveLength(1);
     finish.resolve();
-    await expect.poll(() => parentPrompts, { timeout: 15000 }).toHaveLength(1);
-    expect(parentPrompts[0]).toContain(`Agent ${childId}`);
-    expect(parentPrompts[0]).toContain(`Server: ${remoteId}`);
-    expect(parentPrompts[0]).toContain('event="finished"');
-    await expect.poll(() => records(restarted.paseoHome), { timeout: 5000 }).toEqual([]);
+    await waitForFinishWatchCleanup(restarted);
+    expect(parentPrompts).toEqual([]);
   },
 );
 
@@ -2415,19 +2391,8 @@ test(
     expect(parentPrompts).toHaveLength(1);
     expect((await destination.client.fetchAgent(childId))?.agent.status).toBe("running");
     finish.resolve();
-    await expect.poll(() => parentPrompts, { timeout: 10000 }).toHaveLength(2);
-    expect(parentPrompts[1]).toContain('event="finished"');
-    await expect
-      // Provider start precedes dispatch acknowledgment and the durable removal commit.
-      .poll(
-        async () =>
-          JSON.parse(await readFile(join(a.paseoHome, "finish-subscriptions.json"), "utf8")),
-        {
-          timeout: 10000,
-          message: "Parent accepted completion; waiting for durable intent removal",
-        },
-      )
-      .toEqual([]);
+    await waitForFinishWatchCleanup(a);
+    expect(parentPrompts).toHaveLength(1);
   },
 );
 
@@ -2818,7 +2783,7 @@ test("a pre-write host budget rejection leaves sibling routes connected", async 
 }, 30000);
 
 test.each([false, true])(
-  "remote prompt to a closed agent (archived=%s) reports its new turn instead of stale closure",
+  "remote prompt to a closed agent (archived=%s) settles its new turn without reporting stale closure",
   { timeout: 30000 },
   async (archived) => {
     const parentPrompts: string[] = [];
@@ -2873,9 +2838,8 @@ test.each([false, true])(
     await started.promise;
     expect(parentPrompts).toEqual([]);
     finish.resolve();
-    await expect.poll(() => parentPrompts, { timeout: 10000 }).toHaveLength(1);
-    expect(parentPrompts[0]).toContain('event="finished"');
-    expect(parentPrompts[0]).not.toContain('event="closed"');
+    await waitForFinishWatchCleanup(a);
+    expect(parentPrompts).toEqual([]);
     expect((await destination.client.fetchAgent(child.id))?.agent).toMatchObject({
       status: "idle",
       archivedAt: null,

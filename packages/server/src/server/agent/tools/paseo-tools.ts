@@ -1309,7 +1309,7 @@ function createToolCatalog(
       .optional()
       .default(true)
       .describe(
-        "Get notified when the created agent finishes, errors, or needs permission. Set false for explicit reporting or no completion callback.",
+        "Watch for failures, closure, or permission requests. Successful turns do not notify the caller. Set false to disable the watch.",
       ),
   };
   const canonicalTopLevelInputSchema = {
@@ -1319,7 +1319,7 @@ function createToolCatalog(
       .optional()
       .default(false)
       .describe(
-        "Agent-scoped only: get notified when the created agent finishes, errors, or needs permission.",
+        "Agent-scoped only: watch the created agent for failures, closure, or permission requests.",
       ),
   };
   const legacyAgentToAgentInputSchema = {
@@ -1370,7 +1370,7 @@ function createToolCatalog(
       .optional()
       .default(true)
       .describe(
-        "Get notified when the prompted agent finishes, errors, or needs permission. Set false for explicit reporting or no completion callback.",
+        "Watch the prompted agent for failures, closure, or permission requests. Successful turns do not notify the caller. Set false to disable the watch.",
       ),
   };
   const topLevelSendAgentPromptInputSchema = {
@@ -1383,7 +1383,7 @@ function createToolCatalog(
       .optional()
       .default(false)
       .describe(
-        "Agent-scoped only: get notified when the prompted agent finishes, errors, or needs permission.",
+        "Agent-scoped only: watch the prompted agent for failures, closure, or permission requests.",
       ),
   };
   const sendAgentPromptInputSchema =
@@ -1691,6 +1691,9 @@ function createToolCatalog(
     },
   );
 
+  const AGENT_WATCH_GUIDANCE =
+    "You will get notified of failures, closure, or permission requests. For successful results, use get_agent_activity or ask the agent to report back.";
+
   registerTool(
     "create_agent",
     {
@@ -1768,7 +1771,7 @@ function createToolCatalog(
       const currentSnapshot = agentManager.getAgent(snapshot.id) ?? snapshot;
       const guidance =
         callerAgentId && notifyOnFinish && initialPromptStarted
-          ? "You will get notified when the created agent finishes, errors, or needs permission. Do not poll for status; continue with other work until the notification arrives."
+          ? AGENT_WATCH_GUIDANCE
           : "Creation acknowledged. Observe completion using get_agent_status/get_agent_activity or SDK/RPC subscriptions and wait APIs.";
       const response = {
         content: [],
@@ -2052,9 +2055,6 @@ function createToolCatalog(
     );
   }
 
-  const PROMPTED_AGENT_NOTIFICATION_GUIDANCE =
-    "You will get notified when the prompted agent finishes, errors, or needs permission. Do not poll for status; continue with other work until the notification arrives.";
-
   registerTool(
     "send_agent_prompt",
     {
@@ -2140,9 +2140,7 @@ function createToolCatalog(
             messageId: receipt.messageId,
             activeTurnBehavior: receipt.activeTurnBehavior,
             status: agentManager.getAgent(agentId)?.lifecycle ?? "idle",
-            guidance: notifying
-              ? `${receipt.guidance} ${PROMPTED_AGENT_NOTIFICATION_GUIDANCE}`
-              : receipt.guidance,
+            guidance: notifying ? `${receipt.guidance} ${AGENT_WATCH_GUIDANCE}` : receipt.guidance,
           },
         };
       }
@@ -2183,7 +2181,7 @@ function createToolCatalog(
         disposition,
         status: currentSnapshot?.lifecycle ?? "idle",
         guidance: notifying
-          ? PROMPTED_AGENT_NOTIFICATION_GUIDANCE
+          ? AGENT_WATCH_GUIDANCE
           : "Dispatch acknowledged. Observe completion using get_agent_status/get_agent_activity or SDK/RPC subscriptions and wait APIs.",
       };
       const validJson = ensureValidJson(responseData);

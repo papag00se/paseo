@@ -161,7 +161,7 @@ Setup belongs to the workspace, including combined workspace-plus-agent creation
 
 Users can also detach an existing subagent from the subagents track. Detach is deliberately a manual lifecycle gesture, not an agent-facing MCP tool. It removes the parent and open-tab lifecycle labels: it does not stop, archive, move, or restart the agent. The agent keeps its current `cwd` and `workspaceId`, leaves the former parent's track, and behaves like a root agent for tab close, workspace activity, and future parent archive.
 
-`notifyOnFinish` defaults to `true` for agent-scoped creation and prompt follow-ups because most delegated work needs to report back to the creating agent. Set it to `false` for explicit reporting or no completion callback.
+`notifyOnFinish` defaults to `true` for agent-scoped creation and prompt follow-ups. In this fork it watches for permission requests, failures and closures. Successful turns never prompt the caller. Read the result with `get_agent_activity`, or ask the child to send it explicitly. Set `notifyOnFinish` to `false` to opt out of the watch.
 
 Agent-originated messages and automatic notifications share a recipient-daemon delivery module. A queued receipt acknowledges admission before provider dispatch. The module keeps one ordered queue per recipient, and the recipient reads its prompts in the order the daemon admitted them. Nothing overtakes an older queued message. A prompt takes its place when the daemon admits it, even while the provider is still starting an earlier turn, and a message stays in the queue until the turn that carries it starts. The turn has started when the agent manager acknowledges the run start; a turn that fails after that point is not delivered again.
 
@@ -195,8 +195,7 @@ accepts; rejected dispatch removes only the candidate. Recovery coalesces regist
 caller, child, and host into one watch.
 
 Bootstrap restores these watches after repairing stale running records to `closed` and before opening
-ingress. Reading a closed child's result does not load its provider. A finish notification reports that
-the child has settled (see below); the parent decides whether its task is complete. A child chosen for restart
+ingress. Reading a closed child's result does not load its provider. A child chosen for restart
 recovery is observed only after its resume was sent, so the parent never hears that it was closed
 in between. Archived or deleted parents suppress delivery;
 parent-owned creation watches also stop
@@ -216,19 +215,9 @@ wake-ups), or the child's own outstanding finish subscriptions as a caller. Hear
 crons, change-request watches, and other daemon background items never count: they are external
 triggers, not work the caller is waiting for.
 
-Every turn end reports `finished` at once. When work is still pending, the notice names it and the
-subscription follows the child: each later turn end reports `finished` again, and the child settling
-with nothing pending sends a final `finished` and removes the subscription, even when the work
-drains without another turn. Reporting at once keeps a long-lived task, such as a dev server, from
-leaving the caller without the child's reply. Following is what lets the caller hear the reply a
-background task wakes up later ([#6346](https://github.com/getpaseo/paseo/issues/6346)). A work change
-that leaves work pending sends nothing. Errors, permission requests, and closes report as they
-happen. `followingSince` is stored when following starts, so a restart keeps following instead of
-waiting for another turn end. After 24 hours of following, the caller gets a final `finished` with
-the child's last reply and the subscription ends. Remote children and providers without the probe
-report their first turn end as a settled `finished`.
+The watch follows pending work silently so a later failure or permission request can still reach the caller. Two agents watching each other must not start new turns solely because the other agent finished. The watch ends without a message when the child settles or the 24-hour follow limit expires. A restart preserves that limit. When the host cannot inspect pending work, the first successful turn ends the watch.
 
-Permission requests are notification checkpoints, not the end of that subscription. The caller is notified again after a permission response when the child finishes, errors, or requests another permission.
+Permission requests are notification checkpoints, not the end of that subscription. The caller is notified again after a permission response if the child errors or requests another permission.
 The permission notification includes the normalized request plus the child and request IDs, so the caller can inspect it and respond without fetching agent status.
 A watched child that closes before its finish event also notifies the caller so delegated work cannot disappear silently during archive or workspace teardown.
 

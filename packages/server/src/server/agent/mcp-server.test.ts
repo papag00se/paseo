@@ -143,6 +143,20 @@ afterEach(async () => {
   for (const service of subscriptionServices.splice(0)) await service.close();
 });
 const serverSubscriptionRecords = new WeakMap<object, Map<string, FinishSubscription>>();
+
+async function waitForWatchCleanup(server: object) {
+  await vi.waitFor(() => expect(serverSubscriptionRecords.get(server)!.size).toBe(0));
+}
+
+async function waitForFollowing(server: object, child: string) {
+  await vi.waitFor(() =>
+    expect(
+      [...serverSubscriptionRecords.get(server)!.values()].find(
+        (record) => record.childAgentId === child,
+      )?.followingSince,
+    ).toBeTruthy(),
+  );
+}
 const serverSubscriptions = new WeakMap<object, FinishSubscriptions>();
 const serverDeliveries = new WeakMap<object, AgentMessageDelivery>();
 const toolDeliveries = new WeakMap<object, AgentMessageDelivery>();
@@ -3238,11 +3252,11 @@ describe("create_agent MCP tool", () => {
     });
 
     expect(response.structuredContent.guidance).toBe(
-      "You will get notified when the created agent finishes, errors, or needs permission. Do not poll for status; continue with other work until the notification arrives.",
+      "You will get notified of failures, closure, or permission requests. For successful results, use get_agent_activity or ask the agent to report back.",
     );
   });
 
-  it("notifies the caller when a created child finishes its initial turn before the turn start returns", async () => {
+  it("cleans up silently when a created child finishes before the turn start returns", async () => {
     const workdir = await mkdtemp(join(tmpdir(), "mcp-create-fast-child-"));
     const storage = new AgentStorage(join(workdir, "agents"), logger);
     const parentClient = new HeldTurnAgentClient("claude", false);
@@ -3275,12 +3289,9 @@ describe("create_agent MCP tool", () => {
       });
       const childId = z.object({ agentId: z.string() }).parse(response.structuredContent).agentId;
 
-      await vi.waitFor(() => {
-        const parentPrompts = parentClient.sessions[0]!.prompts;
-        expect(parentPrompts).toHaveLength(1);
-        expect(parentPrompts[0]).toContain(childId);
-        expect(parentPrompts[0]).toContain("finished");
-      });
+      await vi.waitFor(() => expect(agentManager.getAgent(childId)?.lifecycle).toBe("idle"));
+      await waitForWatchCleanup(server);
+      expect(parentClient.sessions[0]!.prompts).toEqual([]);
     } finally {
       await removeAgentStateDir(agentManager, storage, workdir);
     }
@@ -4361,17 +4372,8 @@ describe("send_agent_prompt MCP tool", () => {
         release();
         if (rejectedDispatch) await rejectedDispatch;
         else await dispatch;
-        if (!rejected || priorNotification) {
-          await vi.waitFor(() => expect(client.sessions[0]!.prompts).toHaveLength(1), {
-            timeout: 5000,
-          });
-          expect(parseAgentMessage(client.sessions[0]!.prompts[0])).toMatchObject({
-            source: { kind: "agent-notification", agentId: child.id, event: "finished" },
-          });
-        } else {
-          await serverSubscriptions.get(server)!.close();
-          expect(client.sessions[0]!.prompts).toHaveLength(0);
-        }
+        await waitForWatchCleanup(server);
+        expect(client.sessions[0]!.prompts).toEqual([]);
       } finally {
         await mcpClient?.close();
         await removeAgentStateDir(manager, storage, workdir);
@@ -4385,7 +4387,7 @@ describe("send_agent_prompt MCP tool", () => {
     [false, false],
     [true, true],
   ])(
-    "overlapping follow-ups notify once (first accepted: %s, second accepted: %s)",
+    "overlapping follow-ups settle silently (first accepted: %s, second accepted: %s)",
     async (firstAccepted, secondAccepted) => {
       const workdir = await mkdtemp(join(tmpdir(), "mcp-send-behavior-"));
       const storage = new AgentStorage(join(workdir, "agents"), logger);
@@ -4449,12 +4451,8 @@ describe("send_agent_prompt MCP tool", () => {
         secondResolve(secondAccepted ? "steered" : false);
         await second;
         client.sessions[1]!.finishTurn();
-        await vi.waitFor(() => expect(client.sessions[0]!.prompts).toHaveLength(1));
-        await new Promise((resolve) => setTimeout(resolve, 50));
-        expect(client.sessions[0]!.prompts).toHaveLength(1);
-        expect(parseAgentMessage(client.sessions[0]!.prompts[0])).toMatchObject({
-          source: { kind: "agent-notification", agentId: child.id, event: "finished" },
-        });
+        await waitForWatchCleanup(server);
+        expect(client.sessions[0]!.prompts).toEqual([]);
       } finally {
         await mcpClient?.close();
         await removeAgentStateDir(manager, storage, workdir);
@@ -4669,15 +4667,11 @@ describe("send_agent_prompt MCP tool", () => {
           if (failure) childClient.sessions[0]!.failTurn("Retry failed");
           else childClient.sessions[0]!.finishTurn("Retry done");
         }
-        await vi.waitFor(() => {
-          expect(parentClient.sessions[0]!.prompts).toHaveLength(1);
-          expect(parentClient.sessions[0]!.prompts[0]).toContain(
-            `Agent ${child.id} (Retry child) ${failure ? "errored" : "finished"}.`,
-          );
-          expect(parentClient.sessions[0]!.prompts[0]).not.toContain("Old task failed");
-        });
-        await vi.waitFor(() => expect(agentManager.getAgent(parent.id)?.lifecycle).toBe("idle"));
-        expect(parentClient.sessions[0]!.prompts).toHaveLength(1);
+        await waitForWatchCleanup(server);
+        expect(parentClient.sessions[0]!.prompts).toEqual(
+          failure ? [expect.stringContaining(`Agent ${child.id} (Retry child) errored.`)] : [],
+        );
+        expect(parentClient.sessions[0]!.prompts.join(" ")).not.toContain("Old task failed");
       } finally {
         await removeAgentStateDir(agentManager, storage, workdir);
       }
@@ -4744,10 +4738,8 @@ describe("send_agent_prompt MCP tool", () => {
           await serverDeliveries
             .get(server)!
             .waitForDispatch(child.id, new AbortController().signal);
-          await vi.waitFor(() => {
-            expect(parentClient.sessions[0]!.prompts).toHaveLength(1);
-            expect(parentClient.sessions[0]!.prompts[0]).toContain("finished.");
-          });
+          await waitForWatchCleanup(server);
+          expect(parentClient.sessions[0]!.prompts).toEqual([]);
         } else {
           childClient.sessions[0]!.rejectNextTurnStart(new Error("Requested turn could not start"));
           await expect(
@@ -4773,7 +4765,7 @@ describe("send_agent_prompt MCP tool", () => {
     },
   );
 
-  it("acknowledges a pending agent-scoped turn and notifies its completion", async () => {
+  it("acknowledges a pending agent-scoped turn without prompting on completion", async () => {
     const workdir = await mkdtemp(join(tmpdir(), "mcp-blocking-send-timeout-"));
     const storage = new AgentStorage(join(workdir, "agents"), logger);
     const parentClient = new HeldTurnAgentClient("claude", false);
@@ -4816,19 +4808,14 @@ describe("send_agent_prompt MCP tool", () => {
       expect(response.structuredContent).not.toHaveProperty("lastMessage");
 
       childClient.sessions[0]!.finishTurn();
-
-      await vi.waitFor(() => {
-        const parentPrompts = parentClient.sessions[0]!.prompts;
-        expect(parentPrompts).toHaveLength(1);
-        expect(parentPrompts[0]).toContain(child.id);
-        expect(parentPrompts[0]).toContain("finished");
-      });
+      await waitForWatchCleanup(server);
+      expect(parentClient.sessions[0]!.prompts).toEqual([]);
     } finally {
       vi.useRealTimers();
       await removeAgentStateDir(agentManager, storage, workdir);
     }
   });
-  it("notifies the caller once when it prompts a created child that is still running", async () => {
+  it("settles silently when the caller prompts a created child that is still running", async () => {
     const workdir = await mkdtemp(join(tmpdir(), "mcp-send-running-child-"));
     const storage = new AgentStorage(join(workdir, "agents"), logger);
     const parentClient = new HeldTurnAgentClient("claude", false);
@@ -4878,18 +4865,8 @@ describe("send_agent_prompt MCP tool", () => {
       expect(parentClient.sessions[0]!.prompts).toHaveLength(0);
       childSession.finishTurn();
 
-      function finishNotifications() {
-        return (parentClient.sessions[0]?.prompts ?? []).filter((prompt) =>
-          prompt.includes(`Agent ${childId} (Busy Child) finished.`),
-        );
-      }
-      await vi.waitFor(() => expect(finishNotifications()).not.toHaveLength(0));
-      await new Promise((resolve) => setTimeout(resolve, 100));
-      expect(finishNotifications()).toHaveLength(1);
-      expect(parentClient.sessions[0]!.prompts).toHaveLength(1);
-      expect(parseAgentMessage(parentClient.sessions[0]!.prompts[0])).toMatchObject({
-        source: { kind: "agent-notification", agentId: childId, event: "finished" },
-      });
+      await waitForWatchCleanup(server);
+      expect(parentClient.sessions[0]!.prompts).toEqual([]);
     } finally {
       await removeAgentStateDir(agentManager, storage, workdir);
     }
@@ -4947,12 +4924,8 @@ describe("send_agent_prompt MCP tool", () => {
       expect(agentManager.getAgent(child.id)?.lifecycle).toBe("running");
 
       childSession.finishTurn();
-      await vi.waitFor(() => {
-        const parentPrompts = parentClient.sessions[0]!.prompts;
-        expect(parentPrompts).toHaveLength(1);
-        expect(parentPrompts[0]).toContain(child.id);
-        expect(parentPrompts[0]).toContain("finished");
-      });
+      await waitForWatchCleanup(server);
+      expect(parentClient.sessions[0]!.prompts).toEqual([]);
     } finally {
       await removeAgentStateDir(agentManager, storage, workdir);
     }
@@ -5016,12 +4989,8 @@ describe("send_agent_prompt MCP tool", () => {
         deliveryStatus: "queued",
       });
       await vi.waitFor(() => expect(agentManager.getAgent(child.id)?.lifecycle).toBe("idle"));
-      await vi.waitFor(() => {
-        const parentPrompts = parentClient.sessions[0]!.prompts;
-        expect(parentPrompts).toHaveLength(1);
-        expect(parentPrompts[0]).toContain(child.id);
-        expect(parentPrompts[0]).toContain("finished");
-      });
+      await waitForWatchCleanup(server);
+      expect(parentClient.sessions[0]!.prompts).toEqual([]);
     } finally {
       await removeAgentStateDir(agentManager, storage, workdir);
     }
@@ -5463,7 +5432,7 @@ describe("finish notifications for a child that ends its turn with work pending"
     };
   }
 
-  it("reports the turn end now with its background task, and again when the task wakes the child", async () => {
+  it("neither a pending turn nor its successful background follow-up wakes the caller", async () => {
     const context = await setup();
     const { workdir, storage, agentManager, server, createChild, parentPrompts } = context;
     try {
@@ -5471,11 +5440,8 @@ describe("finish notifications for a child that ends its turn with work pending"
       child.session.pendingWakeup = true;
       child.session.publishBackgroundWork([{ id: "build", description: "npm run build" }]);
       child.session.finishTurn("WAITING for the build");
-      // The task can run for as long as the child lives, so the parent hears this turn now.
-      await vi.waitFor(() => expect(parentPrompts()).toHaveLength(1));
-      expect(parentPrompts()[0]).toContain(`Agent ${child.id} (Builder) finished.`);
-      expect(parentPrompts()[0]).toContain("WAITING for the build");
-      expect(parentPrompts()[0]).toContain("It still has background work that will wake it.");
+      await waitForFollowing(server, child.id);
+      expect(parentPrompts()).toEqual([]);
 
       // Claude publishes the empty roster before the turn its task notification starts.
       child.session.publishBackgroundWork([]);
@@ -5484,26 +5450,14 @@ describe("finish notifications for a child that ends its turn with work pending"
       child.session.pendingWakeup = false;
       child.session.finishTurn("FINAL: done");
 
-      await vi.waitFor(() => expect(parentPrompts()).toHaveLength(2));
-      expect(parentPrompts()[1]).toContain(`Agent ${child.id} (Builder) finished.`);
-      expect(parentPrompts()[1]).toContain("FINAL: done");
-      expect(parentPrompts()[1]).not.toContain("It still has");
-      expect(parseAgentMessage(parentPrompts()[1]!)).toMatchObject({
-        source: { kind: "agent-notification", agentId: child.id, event: "finished" },
-      });
-
-      // A turn after the child settled, as a person starts in the app, reports nothing.
-      child.session.startAutonomousTurn();
-      child.session.finishTurn("Unrelated later work");
-      await vi.waitFor(() => expect(agentManager.getAgent(child.id)?.lifecycle).toBe("idle"));
-      await new Promise((resolve) => setTimeout(resolve, 100));
-      expect(parentPrompts()).toHaveLength(2);
+      await waitForWatchCleanup(server);
+      expect(parentPrompts()).toEqual([]);
     } finally {
       await removeAgentStateDir(agentManager, storage, workdir);
     }
   });
 
-  it("sends the final finish when the background task stops without another turn", async () => {
+  it("ends the watch silently when the background task stops without another turn", async () => {
     const context = await setup();
     const { workdir, storage, agentManager, server, createChild, parentPrompts } = context;
     try {
@@ -5511,29 +5465,19 @@ describe("finish notifications for a child that ends its turn with work pending"
       child.session.pendingWakeup = true;
       child.session.publishBackgroundWork([{ id: "server", description: "dev server" }]);
       child.session.finishTurn("Started the dev server");
-      await vi.waitFor(() => expect(parentPrompts()).toHaveLength(1));
-      expect(parentPrompts()[0]).toContain(`Agent ${child.id} (Builder) finished.`);
-      expect(parentPrompts()[0]).toContain("Started the dev server");
+      await waitForFollowing(server, child.id);
+      expect(parentPrompts()).toEqual([]);
 
       child.session.pendingWakeup = false;
       child.session.publishBackgroundWork([]);
-      await vi.waitFor(() => expect(parentPrompts()).toHaveLength(2));
-      expect(parentPrompts()[1]).toContain(`Agent ${child.id} (Builder) finished.`);
-      expect(parentPrompts()[1]).toContain("Started the dev server");
-      expect(parentPrompts()[1]).not.toContain("It still has");
-
-      // The subscription ended there: a later turn reports nothing.
-      child.session.startAutonomousTurn();
-      child.session.finishTurn("Unrelated later work");
-      await vi.waitFor(() => expect(agentManager.getAgent(child.id)?.lifecycle).toBe("idle"));
-      await new Promise((resolve) => setTimeout(resolve, 100));
-      expect(parentPrompts()).toHaveLength(2);
+      await waitForWatchCleanup(server);
+      expect(parentPrompts()).toEqual([]);
     } finally {
       await removeAgentStateDir(agentManager, storage, workdir);
     }
   });
 
-  it("a heartbeat does not hold the child's finish notification", async () => {
+  it("a heartbeat does not hold the child's watch open", async () => {
     const { workdir, storage, agentManager, server, createChild, parentPrompts } = await setup();
     try {
       const child = await createChild(server, "Watcher");
@@ -5548,14 +5492,14 @@ describe("finish notifications for a child that ends its turn with work pending"
         stop: async () => {},
       });
       child.session.finishTurn("Done; a heartbeat checks CI");
-      await vi.waitFor(() => expect(parentPrompts()).toHaveLength(1));
-      expect(parentPrompts()[0]).toContain(`Agent ${child.id} (Watcher) finished.`);
+      await waitForWatchCleanup(server);
+      expect(parentPrompts()).toEqual([]);
     } finally {
       await removeAgentStateDir(agentManager, storage, workdir);
     }
   });
 
-  it("reports a helper's turn end while it waits on its own child, then its final reply", async () => {
+  it("nested delegations settle without waking either caller", async () => {
     const context = await setup();
     const { workdir, storage, agentManager, server, createChild, parentPrompts } = context;
     try {
@@ -5574,42 +5518,32 @@ describe("finish notifications for a child that ends its turn with work pending"
       );
       const sub = await createChild(helperServer, "Sub helper");
       helper.session.finishTurn("Waiting for my helper");
-      await vi.waitFor(() => expect(parentPrompts()).toHaveLength(1));
-      expect(parentPrompts()[0]).toContain(`Agent ${helper.id} (Helper) finished.`);
-      expect(parentPrompts()[0]).toContain("It still has agents it is waiting on.");
-
+      await waitForFollowing(server, helper.id);
       sub.session.finishTurn("SUB RESULT");
-      // The sub helper's finish starts the helper's next turn.
-      await vi.waitFor(() => expect(helper.session.prompts).toHaveLength(2));
-      expect(helper.session.prompts[1]).toContain(`Agent ${sub.id} (Sub helper) finished.`);
-      await vi.waitFor(() => expect(agentManager.getAgent(helper.id)?.lifecycle).toBe("running"));
-      helper.session.finishTurn("HELPER FINAL");
-
-      await vi.waitFor(() => expect(parentPrompts()).toHaveLength(2));
-      expect(parentPrompts()[1]).toContain(`Agent ${helper.id} (Helper) finished.`);
-      expect(parentPrompts()[1]).toContain("HELPER FINAL");
-      expect(parentPrompts()[1]).not.toContain("It still has");
+      await waitForWatchCleanup(server);
+      expect(helper.session.prompts).toHaveLength(1); // initial prompt only
+      expect(parentPrompts()).toEqual([]);
     } finally {
       await removeAgentStateDir(agentManager, storage, workdir);
     }
   });
 
-  it("a permission request after waking up reaches the parent, and the settled turn still reports", async () => {
+  it("a permission request after waking up reaches the parent, but success does not", async () => {
     const context = await setup();
     const { workdir, storage, agentManager, server, createChild, parentPrompts } = context;
     try {
       const child = await createChild(server, "Planner");
       child.session.pendingWakeup = true;
       child.session.finishTurn("Waiting for research");
-      await vi.waitFor(() => expect(parentPrompts()).toHaveLength(1));
-      expect(parentPrompts()[0]).toContain("Waiting for research");
+      await waitForFollowing(server, child.id);
+      expect(parentPrompts()).toEqual([]);
 
       child.session.startAutonomousTurn();
       child.session.pendingWakeup = false;
       child.session.requestPermission("plan-approval");
-      await vi.waitFor(() => expect(parentPrompts()).toHaveLength(2));
-      expect(parentPrompts()[1]).toContain("needs permission");
-      expect(parentPrompts()[1]).toContain("plan-approval");
+      await vi.waitFor(() => expect(parentPrompts()).toHaveLength(1));
+      expect(parentPrompts()[0]).toContain("needs permission");
+      expect(parentPrompts()[0]).toContain("plan-approval");
 
       await invokeToolWithParsedInput(registeredTool(server, "respond_to_permission"), {
         agentId: child.id,
@@ -5617,9 +5551,8 @@ describe("finish notifications for a child that ends its turn with work pending"
         response: { behavior: "allow" },
       });
       child.session.finishTurn("Plan executed");
-      await vi.waitFor(() => expect(parentPrompts()).toHaveLength(3));
-      expect(parentPrompts()[2]).toContain(`Agent ${child.id} (Planner) finished.`);
-      expect(parentPrompts()[2]).toContain("Plan executed");
+      await waitForWatchCleanup(server);
+      expect(parentPrompts()).toHaveLength(1);
     } finally {
       await removeAgentStateDir(agentManager, storage, workdir);
     }
@@ -5676,22 +5609,9 @@ describe("send_agent_prompt MCP tool to an OMP child", () => {
       parentClient,
       ompSession: omp.latestSession(),
       childId: child.id,
+      server,
       tool: registeredTool(server, "send_agent_prompt"),
     };
-  }
-
-  async function expectOneFinishNotification(
-    agentManager: AgentManager,
-    parentClient: HeldTurnAgentClient,
-    childId: string,
-  ) {
-    await vi.waitFor(() => expect(agentManager.getAgent(childId)?.lifecycle).toBe("idle"));
-    await vi.waitFor(() => {
-      expect(parentClient.sessions[0]!.prompts).toHaveLength(1);
-      expect(parentClient.sessions[0]!.prompts[0]).toContain(
-        `Agent ${childId} (OMP child) finished.`,
-      );
-    });
   }
 
   it.each([
@@ -5800,7 +5720,7 @@ describe("send_agent_prompt MCP tool to an OMP child", () => {
   );
 
   it("lets an idle child start a run with the follow-up", async () => {
-    const { agentManager, storage, workdir, parentClient, ompSession, childId, tool } =
+    const { agentManager, storage, workdir, parentClient, ompSession, childId, tool, server } =
       await setupOmpChild();
     try {
       const response = await invokeToolWithParsedInput(tool, {
@@ -5823,7 +5743,9 @@ describe("send_agent_prompt MCP tool to an OMP child", () => {
       ompSession.streamAssistantText("Build is green");
       await vi.waitFor(() => expect(agentManager.getAgent(childId)?.lifecycle).toBe("running"));
       ompSession.finishTurn();
-      await expectOneFinishNotification(agentManager, parentClient, childId);
+      await waitForWatchCleanup(server);
+      expect(agentManager.getAgent(childId)?.lifecycle).toBe("idle");
+      expect(parentClient.sessions[0]!.prompts).toEqual([]);
     } finally {
       await removeAgentStateDir(agentManager, storage, workdir);
     }
@@ -8341,10 +8263,9 @@ describe("local durable finish subscription MCP wiring", () => {
         expect(serverSubscriptionRecords.get(server)!.size).toBe(1);
         expect(prompts()).not.toContain("finished.");
         childClient.sessions[0]!.finishTurn("Permission work complete");
-        await vi.waitFor(() => expect(prompts()).toContain("finished."));
-        expect(prompts()).toContain("Permission work complete");
+        await waitForWatchCleanup(server);
+        expect(prompts()).not.toContain("Permission work complete");
         expect(permissionIds()).toEqual(["first", "second"]);
-        await vi.waitFor(() => expect(serverSubscriptionRecords.get(server)!.size).toBe(0));
       } finally {
         await mcp?.close();
         await removeAgentStateDir(manager, storage, workdir);

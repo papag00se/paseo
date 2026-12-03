@@ -8,6 +8,8 @@ The release merge uses the previous release tag (`v0.16.2`) as its base; otherwi
 
 The approved local plugins are checked against an isolated 0.18.2 daemon before the live swap. Role Orchestrator runs on its own: it does not publish Juke profiles or offer Juke completion settings. Juke is not part of this deployment.
 
+Successful turns never send automatic `finished` prompts. Reciprocal watches could otherwise keep waking both agents. See [agent lifecycle](../agent-lifecycle.md) for result retrieval and the alerts that still reach callers.
+
 ## Conversation pairing prototype
 
 The installed Handle Pro `conversation-pair` plugin supersedes the one-conversation prototype below. Its maintained source and setup are in `koralabs/adahandle-internal` on `handle-pro-coordination`, under `paseo-pair/`. Do not use the prototype to start a second listener alongside the plugin.
