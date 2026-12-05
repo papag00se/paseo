@@ -128,9 +128,11 @@ export function updatedSettings(config, piSettings, models) {
   const nextConfig = structuredClone(config);
   nextConfig.agents ??= {};
   nextConfig.agents.providers ??= {};
-  for (const id of ["claude", "codex", "pi"]) {
+  const lists = { ...models };
+  if (nextConfig.agents.providers["pi-worker"]?.extends === "pi") lists["pi-worker"] = models.pi;
+  for (const [id, list] of Object.entries(lists)) {
     const provider = (nextConfig.agents.providers[id] ??= {});
-    provider.models = models[id];
+    provider.models = list;
     // Old additions would reintroduce retired entries or a second default.
     delete provider.additionalModels;
   }
