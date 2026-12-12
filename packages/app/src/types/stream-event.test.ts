@@ -99,14 +99,14 @@ describe("applyStreamEvent", () => {
       text: "Let me ",
       status: "ready",
       timestamp: baseTimestamp,
-      timelineCursor: { epoch: "epoch-a", seq: 10 },
+      timelineCursor: { epoch: "epoch-a", seq: 10, anchorSeq: 10 },
     };
     const result = applyStreamEvent({
       tail: [prefix],
       head: [],
       event: reasoningChunk("think..."),
       timestamp: baseTimestamp,
-      timelineCursor: { epoch: "epoch-a", seq: 11 },
+      timelineCursor: { epoch: "epoch-a", seq: 11, anchorSeq: 11 },
     });
     expect(result.tail).toEqual([]);
     expect(result.head).toEqual([
@@ -114,7 +114,7 @@ describe("applyStreamEvent", () => {
         id: prefix.id,
         text: "Let me think...",
         status: "loading",
-        timelineCursor: { epoch: "epoch-a", seq: 11 },
+        timelineCursor: expect.objectContaining({ epoch: "epoch-a", seq: 11 }),
       }),
     ]);
   });
@@ -126,11 +126,11 @@ describe("applyStreamEvent", () => {
       text: "Previous turn",
       status: "ready",
       timestamp: baseTimestamp,
-      timelineCursor: { epoch: "epoch-a", seq: 10 },
+      timelineCursor: { epoch: "epoch-a", seq: 10, anchorSeq: 10 },
     };
     for (const cursor of [
-      { epoch: "epoch-a", seq: 12 },
-      { epoch: "epoch-b", seq: 11 },
+      { epoch: "epoch-a", seq: 12, anchorSeq: 12 },
+      { epoch: "epoch-b", seq: 11, anchorSeq: 11 },
     ]) {
       const result = applyStreamEvent({
         tail: [prefix],

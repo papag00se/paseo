@@ -522,7 +522,9 @@ test("workspace handles keep identity and refresh snapshots through existing dri
   expect(workspace.current()).toEqual(openedWorkspace);
 
   const refreshedWorkspace = createWorkspace({ name: "sdk refreshed" });
-  const refetchPromise = workspace.refresh({ requestId: "workspace-refetch-request" });
+  const refetchPromise = workspace.refresh({
+    requestId: "workspace-refetch-request",
+  });
   expect(parseSentSessionMessage(ws.sent.at(-1))).toMatchObject({
     type: "fetch_workspaces_request",
     requestId: "workspace-refetch-request",
@@ -581,7 +583,11 @@ test("workspace handles keep identity and refresh snapshots through existing dri
   ws.message(
     sessionMessage({
       type: "workspace_update",
-      payload: { subscriptionId: "workspaces-sdk", kind: "upsert", workspace: pushedWorkspace },
+      payload: {
+        subscriptionId: "workspaces-sdk",
+        kind: "upsert",
+        workspace: pushedWorkspace,
+      },
     }),
   );
   expect(updates).toEqual(["sdk pushed"]);
@@ -649,7 +655,10 @@ test("workspace handles keep identity and refresh snapshots through existing dri
 
 test("plugin-shaped PR workspace create and agent create use the existing daemon RPCs", async () => {
   const { client, ws } = await connectClient();
-  const createdWorkspace = createWorkspace({ id: "workspace_fresh", name: "Issue 42" });
+  const createdWorkspace = createWorkspace({
+    id: "workspace_fresh",
+    name: "Issue 42",
+  });
 
   const workspacePromise = client.workspaces.create({
     source: {
@@ -733,7 +742,12 @@ test("agents.create forwards internal on the request, outside the agent config",
   const request = parseSentSessionMessage(ws.sent.at(-1));
   expect(request).toMatchObject({
     type: "create_agent_request",
-    config: { provider: "codex", model: "gpt-5.4", cwd: "/repo/sdk", title: "Summary helper" },
+    config: {
+      provider: "codex",
+      model: "gpt-5.4",
+      cwd: "/repo/sdk",
+      title: "Summary helper",
+    },
     background: true,
     autoArchive: true,
   });
@@ -800,7 +814,10 @@ test("a background agent in an existing workspace fails before sending on a host
   const sentBefore = ws.sent.length;
 
   await expect(
-    workspace.agents.create({ config: { provider: "codex/gpt-5.4" }, background: true }),
+    workspace.agents.create({
+      config: { provider: "codex/gpt-5.4" },
+      background: true,
+    }),
   ).rejects.toThrow("Update the host to use background agents.");
   expect(ws.sent).toHaveLength(sentBefore);
 
@@ -844,7 +861,10 @@ test("a background agent in an existing workspace is sent to a host with backgro
         status: "agent_created",
         requestId: request.requestId,
         agentId: "agent_background",
-        agent: createAgent({ id: "agent_background", workspaceId: "workspace_open" }),
+        agent: createAgent({
+          id: "agent_background",
+          workspaceId: "workspace_open",
+        }),
       },
     }),
   );
@@ -899,7 +919,12 @@ test("agent handles delegate create, send, timeline refetch, archive, delete, an
   ws.message(
     sessionMessage({
       type: "agent_update",
-      payload: { subscriptionId: "agents-sdk", kind: "upsert", agent: updatedAgent, project: null },
+      payload: {
+        subscriptionId: "agents-sdk",
+        kind: "upsert",
+        agent: updatedAgent,
+        project: null,
+      },
     }),
   );
   expect(updatedAgents).toEqual(["Updated"]);
@@ -976,7 +1001,10 @@ test("agent handles delegate create, send, timeline refetch, archive, delete, an
       },
     }),
   );
-  await expect(runPromise).resolves.toMatchObject({ status: "idle", lastMessage: "DONE" });
+  await expect(runPromise).resolves.toMatchObject({
+    status: "idle",
+    lastMessage: "DONE",
+  });
   expect(agent.current()).toEqual(finishedAgent);
 
   const defaultWaitPromise = agent.waitForFinish();
@@ -1055,7 +1083,11 @@ test("agent handles delegate create, send, timeline refetch, archive, delete, an
   ws.message(
     sessionMessage({
       type: "agent.timeline.append.response",
-      payload: { requestId: appendRequest.requestId, seq: 8, epoch: "epoch-sdk" },
+      payload: {
+        requestId: appendRequest.requestId,
+        seq: 8,
+        epoch: "epoch-sdk",
+      },
     }),
   );
   await expect(appendPromise).resolves.toEqual({ seq: 8, epoch: "epoch-sdk" });
@@ -1084,7 +1116,10 @@ test("agent handles delegate create, send, timeline refetch, archive, delete, an
 
   const deletePromise = agent.delete();
   const deleteRequest = parseSentSessionMessage(ws.sent.at(-1));
-  expect(deleteRequest).toMatchObject({ type: "delete_agent_request", agentId: "agent_sdk" });
+  expect(deleteRequest).toMatchObject({
+    type: "delete_agent_request",
+    agentId: "agent_sdk",
+  });
   ws.message(
     sessionMessage({
       type: "agent_deleted",
@@ -1102,7 +1137,9 @@ test("agent handles list the session's own commands through the existing daemon 
   const { client, ws } = await connectClient();
   const agent = client.agents.ref("agent_sdk");
 
-  const commandsPromise = agent.commands({ requestId: "agent-commands-request" });
+  const commandsPromise = agent.commands({
+    requestId: "agent-commands-request",
+  });
   const request = parseSentSessionMessage(ws.sent.at(-1));
   expect(request).toMatchObject({
     type: "list_commands_request",
@@ -1178,7 +1215,11 @@ test("agent handles expose the observed snapshot through readonly properties", a
     lastUsage: { inputTokens: 120, outputTokens: 45, totalCostUsd: 0.02 },
     lastError: "provider exited",
     features: [{ type: "toggle", id: "web-search", label: "Web search", value: true }],
-    runtimeInfo: { provider: "codex", sessionId: "session-sdk", model: "gpt-5.4" },
+    runtimeInfo: {
+      provider: "codex",
+      sessionId: "session-sdk",
+      model: "gpt-5.4",
+    },
     archivedAt: "2026-05-16T02:00:00.000Z",
   });
   await observeAgents(client, ws);
@@ -1204,7 +1245,11 @@ test("agent handles expose the observed snapshot through readonly properties", a
     turnId: "turn-sdk",
     startedAt: "2026-05-16T00:05:00.000Z",
   });
-  expect(agent.lastUsage).toEqual({ inputTokens: 120, outputTokens: 45, totalCostUsd: 0.02 });
+  expect(agent.lastUsage).toEqual({
+    inputTokens: 120,
+    outputTokens: 45,
+    totalCostUsd: 0.02,
+  });
   expect(agent.lastError).toBe("provider exited");
   expect(agent.features).toEqual([
     { type: "toggle", id: "web-search", label: "Web search", value: true },
@@ -1361,7 +1406,10 @@ test("provider actions delegate to existing provider RPCs and local snapshot upd
     entries: [{ provider: "codex", status: "ready", enabled: true }],
   });
 
-  const readyPromise = client.providers.waitForReady({ cwd: "/repo/sdk", timeoutMs: 5_000 });
+  const readyPromise = client.providers.waitForReady({
+    cwd: "/repo/sdk",
+    timeoutMs: 5_000,
+  });
   acknowledgeObservation(ws, "provider-wait");
   await new Promise((resolve) => setTimeout(resolve, 0));
   const readyRequest = parseSentSessionMessage(ws.sent.at(-1));
@@ -1803,7 +1851,9 @@ test("canceled timeline handles and captured state are collectible while their A
   const source = `
     import assert from "node:assert/strict";
     import { createPaseoApi } from ${JSON.stringify(new URL("./index.ts", import.meta.url).href)};
-    import { DaemonClient } from ${JSON.stringify(new URL("./daemon-client.ts", import.meta.url).href)};
+    import { DaemonClient } from ${JSON.stringify(
+      new URL("./daemon-client.ts", import.meta.url).href,
+    )};
     const drivers = [], apis = [];
     let errors = 0;
     async function batch(mode) {
@@ -1861,7 +1911,10 @@ test("canceled timeline handles and captured state are collectible while their A
 test("qualified parents preserve foreign identity without resolving an equal local agent ID", async () => {
   const { client, ws } = await connectClient();
   const localParent = client.agents.ref("same-parent");
-  expect(localParent.address).toEqual({ serverId: "srv_sdk_test", agentId: "same-parent" });
+  expect(localParent.address).toEqual({
+    serverId: "srv_sdk_test",
+    agentId: "same-parent",
+  });
   const creating = client.agents.create({
     config: { provider: "codex/gpt-5.4" },
     cwd: "/repo/sdk",
@@ -1890,7 +1943,10 @@ test("qualified parents preserve foreign identity without resolving an equal loc
   );
   await creating;
   await client.close();
-  expect(localParent.address).toEqual({ serverId: "srv_sdk_test", agentId: "same-parent" });
+  expect(localParent.address).toEqual({
+    serverId: "srv_sdk_test",
+    agentId: "same-parent",
+  });
 });
 
 test("agent reload reopens through the daemon RPC then returns the observed snapshot; refresh remains a read", async () => {
@@ -1956,7 +2012,10 @@ test("agent reload reopens through the daemon RPC then returns the observed snap
   }
 });
 
-const BACKGROUND_WORK_FEATURES = { ownedSubscriptions: true, agentBackgroundWork: true };
+const BACKGROUND_WORK_FEATURES = {
+  ownedSubscriptions: true,
+  agentBackgroundWork: true,
+};
 const SHELL_ITEM = {
   id: "bash-1",
   kind: "shell",
@@ -1966,11 +2025,19 @@ const SHELL_ITEM = {
 
 function answerBackgroundWorkList(ws: FakeWebSocket, items: unknown[]): void {
   const request = parseSentSessionMessage(ws.sent.at(-1));
-  expect(request).toMatchObject({ type: "agent.background_work.list.request", agentId: "agent-a" });
+  expect(request).toMatchObject({
+    type: "agent.background_work.list.request",
+    agentId: "agent-a",
+  });
   ws.message(
     sessionMessage({
       type: "agent.background_work.list.response",
-      payload: { requestId: request.requestId, agentId: "agent-a", items, error: null },
+      payload: {
+        requestId: request.requestId,
+        agentId: "agent-a",
+        items,
+        error: null,
+      },
     }),
   );
 }
@@ -1980,7 +2047,10 @@ test("agent handles list background work", async () => {
 
   const pending = client.agents.ref("agent-a").backgroundWork.list();
   const request = parseSentSessionMessage(ws.sent.at(-1));
-  expect(request).toMatchObject({ type: "agent.background_work.list.request", agentId: "agent-a" });
+  expect(request).toMatchObject({
+    type: "agent.background_work.list.request",
+    agentId: "agent-a",
+  });
   ws.message(
     sessionMessage({
       type: "agent.background_work.list.response",
@@ -2015,13 +2085,21 @@ test("agent handles follow only their own background work", async () => {
   ws.message(
     sessionMessage({
       type: "agent.background_work.update",
-      payload: { subscriptionId: "background-work-sdk", agentId: "agent-b", items: [SHELL_ITEM] },
+      payload: {
+        subscriptionId: "background-work-sdk",
+        agentId: "agent-b",
+        items: [SHELL_ITEM],
+      },
     }),
   );
   ws.message(
     sessionMessage({
       type: "agent.background_work.update",
-      payload: { subscriptionId: "background-work-sdk", agentId: "agent-a", items: [SHELL_ITEM] },
+      payload: {
+        subscriptionId: "background-work-sdk",
+        agentId: "agent-a",
+        items: [SHELL_ITEM],
+      },
     }),
   );
   await vi.waitFor(() => expect(received).toEqual([[], [SHELL_ITEM]]));
@@ -2030,7 +2108,11 @@ test("agent handles follow only their own background work", async () => {
   ws.message(
     sessionMessage({
       type: "agent.background_work.update",
-      payload: { subscriptionId: "background-work-sdk", agentId: "agent-a", items: [] },
+      payload: {
+        subscriptionId: "background-work-sdk",
+        agentId: "agent-a",
+        items: [],
+      },
     }),
   );
   expect(received).toEqual([[], [SHELL_ITEM]]);
@@ -2091,7 +2173,11 @@ test("background work subscriptions keep an update that overtakes their list", a
   ws.message(
     sessionMessage({
       type: "agent.background_work.update",
-      payload: { subscriptionId: "background-work-sdk", agentId: "agent-a", items: [] },
+      payload: {
+        subscriptionId: "background-work-sdk",
+        agentId: "agent-a",
+        items: [],
+      },
     }),
   );
   ws.message(
@@ -2150,7 +2236,12 @@ test("background work subscriptions report a failed list to onError", async () =
   ws.message(
     sessionMessage({
       type: "agent.background_work.list.response",
-      payload: { requestId: listRequest.requestId, agentId: "agent-a", items: [], error: "boom" },
+      payload: {
+        requestId: listRequest.requestId,
+        agentId: "agent-a",
+        items: [],
+        error: "boom",
+      },
     }),
   );
 
@@ -2202,9 +2293,292 @@ test("background stop sends the live item token and waits for the response", asy
 test("background stop rejects when the host does not advertise the operation", async () => {
   const { client } = await connectClient(BACKGROUND_WORK_FEATURES);
   await expect(
-    client.agents
-      .ref("agent-a")
-      .backgroundWork.stop({ ...SHELL_ITEM, canStop: true, stopToken: "generation" }),
+    client.agents.ref("agent-a").backgroundWork.stop({
+      ...SHELL_ITEM,
+      canStop: true,
+      stopToken: "generation",
+    }),
   ).rejects.toThrow("Update the host");
+  await client.close();
+});
+
+const AGENT_QUEUE_FEATURES = {
+  ownedSubscriptions: true,
+  agentMessageQueue: true,
+};
+const QUEUED_ITEM = {
+  id: "msg-1",
+  seq: 1,
+  enqueuedAt: "2026-11-30T08:00:00.000Z",
+  text: "Check logs",
+  sender: { kind: "user" as const },
+  held: false,
+  state: "queued" as const,
+};
+
+async function answerQueueList(ws: FakeWebSocket, held: boolean, items: unknown[]): Promise<void> {
+  // The list consults the client's cache before it asks the host.
+  const request = await vi.waitFor(() => {
+    const sent = parseSentSessionMessage(ws.sent.at(-1));
+    expect(sent).toEqual({
+      type: "agent.queue.sync.request",
+      requestId: expect.any(String),
+      args: { agentId: "agent-a" },
+    });
+    return sent;
+  });
+  ws.message(
+    sessionMessage({
+      type: "agent.queue.sync.response",
+      payload: {
+        requestId: request.requestId,
+        sync: {
+          mode: "snapshot",
+          epoch: "epoch-1",
+          headSeq: items.length,
+          reason: "no_cursor",
+        },
+        snapshot: {
+          items: items.map((value, index) => ({ seq: index + 1, value })),
+          meta: { held },
+        },
+        error: null,
+      },
+    }),
+  );
+}
+
+test("agent handles list, withdraw, and promote queue items", async () => {
+  const { client, ws } = await connectClient(AGENT_QUEUE_FEATURES);
+  const queue = client.agents.ref("agent-a").queue;
+
+  const listed = queue.list();
+  await answerQueueList(ws, true, [QUEUED_ITEM]);
+  await expect(listed).resolves.toEqual({ held: true, items: [QUEUED_ITEM] });
+
+  const withdrawn = queue.withdraw("msg-1");
+  const withdrawReq = parseSentSessionMessage(ws.sent.at(-1));
+  expect(withdrawReq).toMatchObject({
+    type: "agent.queue.withdraw.request",
+    agentId: "agent-a",
+    messageId: "msg-1",
+  });
+  ws.message(
+    sessionMessage({
+      type: "agent.queue.withdraw.response",
+      payload: {
+        requestId: withdrawReq.requestId,
+        agentId: "agent-a",
+        messageId: "msg-1",
+        withdrawn: true,
+        item: QUEUED_ITEM,
+        reason: null,
+        error: null,
+      },
+    }),
+  );
+  await expect(withdrawn).resolves.toEqual({
+    withdrawn: true,
+    item: QUEUED_ITEM,
+  });
+
+  const promoted = queue.promote("msg-1", "steer");
+  const promoteReq = parseSentSessionMessage(ws.sent.at(-1));
+  expect(promoteReq).toMatchObject({
+    type: "agent.queue.promote.request",
+    agentId: "agent-a",
+    messageId: "msg-1",
+    activeTurnBehavior: "steer",
+  });
+  ws.message(
+    sessionMessage({
+      type: "agent.queue.promote.response",
+      payload: {
+        requestId: promoteReq.requestId,
+        agentId: "agent-a",
+        messageId: "msg-1",
+        promoted: false,
+        reason: "already_dispatching",
+        error: null,
+      },
+    }),
+  );
+  await expect(promoted).resolves.toEqual({
+    promoted: false,
+    reason: "already_dispatching",
+  });
+  await client.close();
+});
+
+test("agent queue subscriptions sync with cursor, drop stale updates, and resync on reconnect", async () => {
+  const { client, ws } = await connectClient(AGENT_QUEUE_FEATURES);
+  const received: unknown[] = [];
+
+  const unsubscribe = client.agents.ref("agent-a").queue.subscribe((state) => received.push(state));
+  const subscribeReq = await vi.waitFor(() => {
+    const sent = parseSentSessionMessage(ws.sent.at(-1));
+    expect(sent).toEqual({
+      type: "agent.queue.sync.request",
+      requestId: expect.any(String),
+      args: { agentId: "agent-a" },
+      subscribe: {},
+    });
+    return sent;
+  });
+  ws.message(
+    sessionMessage({
+      type: "agent.queue.sync.response",
+      payload: {
+        requestId: subscribeReq.requestId,
+        subscriptionId: "queue-sdk",
+        sync: {
+          mode: "snapshot",
+          epoch: "epoch-1",
+          headSeq: 2,
+          reason: "no_cursor",
+        },
+        snapshot: { items: [], meta: { held: true } },
+        error: null,
+      },
+    }),
+  );
+  await vi.waitFor(() => expect(received).toEqual([{ held: true, items: [] }]));
+
+  // A frame the snapshot already covers is a duplicate and changes nothing.
+  ws.message(
+    sessionMessage({
+      type: "agent.queue.update",
+      payload: {
+        subscriptionId: "queue-sdk",
+        epoch: "epoch-1",
+        prevSeq: 1,
+        seq: 2,
+        event: {
+          upserts: [{ seq: 2, value: QUEUED_ITEM }],
+          removals: [],
+          meta: { held: false },
+        },
+      },
+    }),
+  );
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  expect(received).toEqual([{ held: true, items: [] }]);
+
+  ws.message(
+    sessionMessage({
+      type: "agent.queue.update",
+      payload: {
+        subscriptionId: "queue-sdk",
+        epoch: "epoch-1",
+        prevSeq: 2,
+        seq: 3,
+        event: {
+          upserts: [{ seq: 3, value: QUEUED_ITEM }],
+          removals: [],
+          meta: { held: false },
+        },
+      },
+    }),
+  );
+  await vi.waitFor(() =>
+    expect(received).toEqual([
+      { held: true, items: [] },
+      { held: false, items: [QUEUED_ITEM] },
+    ]),
+  );
+
+  // Reconnect resubscribes from the cursor; an empty catch-up delivers nothing new.
+  ws.readyState = 3;
+  ws.onclose?.({ code: 1006, reason: "Connection lost" });
+  const reconnecting = client.connect();
+  const next = FakeWebSocket.instances[1];
+  next.open();
+  next.message(
+    sessionMessage({
+      type: "status",
+      payload: {
+        status: "server_info",
+        serverId: "srv_sdk_test",
+        hostname: null,
+        version: null,
+        features: AGENT_QUEUE_FEATURES,
+      },
+    }),
+  );
+  await reconnecting;
+  await vi.waitFor(() =>
+    expect(parseSentSessionMessage(next.sent.at(-1))).toMatchObject({
+      type: "agent.queue.sync.request",
+      args: { agentId: "agent-a" },
+      subscribe: {},
+      sync: { epoch: "epoch-1", afterSeq: 3 },
+    }),
+  );
+  const reconnectReq = parseSentSessionMessage(next.sent.at(-1));
+  next.message(
+    sessionMessage({
+      type: "agent.queue.sync.response",
+      payload: {
+        requestId: reconnectReq.requestId,
+        subscriptionId: "queue-sdk-2",
+        sync: { mode: "changes", epoch: "epoch-1", headSeq: 3 },
+        delta: { upserts: [], removals: [] },
+        error: null,
+      },
+    }),
+  );
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  expect(received).toHaveLength(2);
+
+  next.message(
+    sessionMessage({
+      type: "agent.queue.update",
+      payload: {
+        subscriptionId: "queue-sdk-2",
+        epoch: "epoch-1",
+        prevSeq: 3,
+        seq: 4,
+        event: { upserts: [], removals: [{ id: "msg-1", seq: 4 }] },
+      },
+    }),
+  );
+  await vi.waitFor(() =>
+    expect(received).toEqual([
+      { held: true, items: [] },
+      { held: false, items: [QUEUED_ITEM] },
+      { held: false, items: [] },
+    ]),
+  );
+
+  unsubscribe();
+  next.message(
+    sessionMessage({
+      type: "agent.queue.update",
+      payload: {
+        subscriptionId: "queue-sdk-2",
+        epoch: "epoch-1",
+        prevSeq: 4,
+        seq: 5,
+        event: {
+          upserts: [{ seq: 5, value: QUEUED_ITEM }],
+          removals: [],
+          meta: { held: true },
+        },
+      },
+    }),
+  );
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  expect(received).toHaveLength(3);
+  await client.close();
+});
+
+test("agent queue asks for a host update when the daemon lacks agentMessageQueue", async () => {
+  const { client } = await connectClient({ ownedSubscriptions: true });
+  const handle = client.agents.ref("agent-a");
+
+  await expect(handle.queue.list()).rejects.toThrow("Update the host");
+  await expect(handle.queue.withdraw("msg-1")).rejects.toThrow("Update the host");
+  await expect(handle.queue.promote("msg-1", "steer")).rejects.toThrow("Update the host");
+  expect(() => handle.queue.subscribe(() => {})).toThrow("Update the host");
   await client.close();
 });

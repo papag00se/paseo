@@ -13,7 +13,12 @@ test("an agent gets its own scope with memory caps, a CPU window Node sizes work
   const out = run(
     'cg=/sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup); echo "$cg"; cat $cg/memory.high $cg/memory.max $cg/memory.swap.max; ' +
       'echo "$TMPDIR"; node -e "console.log(require(\'os\').availableParallelism())"',
-    { PASEO_AGENT_CPUS: "3", PASEO_AGENT_MEMORY_HIGH: "300M", PASEO_AGENT_MEMORY_MAX: "400M", PASEO_AGENT_SWAP_MAX: "0" },
+    {
+      PASEO_AGENT_CPUS: "3",
+      PASEO_AGENT_MEMORY_HIGH: "300M",
+      PASEO_AGENT_MEMORY_MAX: "400M",
+      PASEO_AGENT_SWAP_MAX: "0",
+    },
   );
   assert.equal(out.status, 0, out.stderr);
   const [cgroup, high, max, swap, tmp, parallelism] = out.stdout.trim().split("\n");
@@ -27,15 +32,21 @@ test("an agent gets its own scope with memory caps, a CPU window Node sizes work
 
 test("a child over the memory cap is killed inside the agent's scope and the agent keeps running", () => {
   const out = run(
-    "python3 -c 'b = bytearray(700 * 2**20); b[::4096] = b\"x\" * len(b[::4096])'; echo \"child=$?\"; echo agent-alive",
-    { PASEO_AGENT_MEMORY_HIGH: "infinity", PASEO_AGENT_MEMORY_MAX: "300M", PASEO_AGENT_SWAP_MAX: "0" },
+    'python3 -c \'b = bytearray(700 * 2**20); b[::4096] = b"x" * len(b[::4096])\'; echo "child=$?"; echo agent-alive',
+    {
+      PASEO_AGENT_MEMORY_HIGH: "infinity",
+      PASEO_AGENT_MEMORY_MAX: "300M",
+      PASEO_AGENT_SWAP_MAX: "0",
+    },
   );
   assert.equal(out.status, 0, out.stderr);
   assert.match(out.stdout, /child=137\nagent-alive/); // 137 = SIGKILL from the cgroup OOM killer
 });
 
 test("concurrent agents rotate CPU windows instead of piling onto the same cores", () => {
-  const windows = [0, 1].map(() => run("taskset -cp $$ | sed 's/.*: //'", { PASEO_AGENT_CPUS: "4" }).stdout.trim());
+  const windows = [0, 1].map(() =>
+    run("taskset -cp $$ | sed 's/.*: //'", { PASEO_AGENT_CPUS: "4" }).stdout.trim(),
+  );
   assert.notEqual(windows[0], windows[1]);
 });
 

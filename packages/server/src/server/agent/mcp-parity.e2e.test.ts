@@ -2,13 +2,14 @@ import os from "node:os";
 import { waitForFinishWatchCleanup } from "../test-utils/finish-watch.js";
 import path from "node:path";
 import { execSync } from "node:child_process";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
 import { experimental_createMCPClient } from "ai";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { z } from "zod";
 
 import { AGENT_WAIT_TIMEOUT_MS } from "./mcp-shared.js";
+import { readLocalCredential } from "../local-credential.js";
 import { createTestPaseoDaemon, type TestPaseoDaemon } from "../test-utils/paseo-daemon.js";
 import { createTestAgentClients } from "../test-utils/fake-agent-client.js";
 import type { AgentClient, AgentProvider, AgentSessionConfig } from "./agent-sdk-types.js";
@@ -28,6 +29,7 @@ interface McpToolResult {
 
 interface McpClient {
   callTool: (input: { name: string; args?: StructuredContent }) => Promise<McpToolResult>;
+  listTools: () => Promise<{ tools: Array<{ name: string }> }>;
   close: () => Promise<void>;
 }
 
@@ -83,11 +85,20 @@ function getStructuredContent(result: McpToolResult): StructuredContent | null {
   return null;
 }
 
-async function createMcpClient(url: string): Promise<McpClient> {
-  const transport = new StreamableHTTPClientTransport(new URL(url));
+async function createMcpClient(url: string, authToken: string): Promise<McpClient> {
+  const transport = new StreamableHTTPClientTransport(new URL(url), {
+    requestInit: { headers: { Authorization: `Bearer ${authToken}` } },
+  });
   const rawClient = await experimental_createMCPClient({ transport });
   const boundCallTool: McpClient["callTool"] = Reflect.get(rawClient, "callTool").bind(rawClient);
-  return { callTool: boundCallTool, close: () => rawClient.close() };
+  const boundListTools: McpClient["listTools"] = Reflect.get(rawClient, "listTools").bind(
+    rawClient,
+  );
+  return {
+    callTool: boundCallTool,
+    listTools: boundListTools,
+    close: () => rawClient.close(),
+  };
 }
 
 async function callToolStructured(
@@ -263,7 +274,10 @@ async function killTerminalIfPresent(terminalId: string | null | undefined): Pro
     return;
   }
   try {
-    await agentScopedClient.callTool({ name: "kill_terminal", args: { terminalId } });
+    await agentScopedClient.callTool({
+      name: "kill_terminal",
+      args: { terminalId },
+    });
   } catch {
     // ignore cleanup errors
   }
@@ -278,11 +292,18 @@ beforeAll(async () => {
     agentClients: createRecordingAgentClients(),
     agentProfiles: [seededAgentProfile],
   });
-  topLevelClient = await createMcpClient(`http://127.0.0.1:${daemonHandle.port}/mcp/agents`);
+  const localToken = readLocalCredential(daemonHandle.paseoHome)!;
+  topLevelClient = await createMcpClient(
+    `http://127.0.0.1:${daemonHandle.port}/mcp/agents`,
+    localToken,
+  );
 
   const parentPayload = await callToolStructured(topLevelClient, "create_agent", {
     relationship: { kind: "detached" },
-    workspace: { kind: "create", source: { kind: "directory", path: parentAgentCwd } },
+    workspace: {
+      kind: "create",
+      source: { kind: "directory", path: parentAgentCwd },
+    },
     title: "MCP parity parent",
     provider: "claude/claude-test-model",
     initialPrompt: "say done and stop",
@@ -292,11 +313,18 @@ beforeAll(async () => {
 
   agentScopedClient = await createMcpClient(
     `http://127.0.0.1:${daemonHandle.port}/mcp/agents?callerAgentId=${parentAgentId}`,
+    localToken,
   );
 
   execSync("git init -b main", { cwd: worktreeRepoCwd, stdio: "pipe" });
-  execSync("git config user.email 'test@example.com'", { cwd: worktreeRepoCwd, stdio: "pipe" });
-  execSync("git config user.name 'Test User'", { cwd: worktreeRepoCwd, stdio: "pipe" });
+  execSync("git config user.email 'test@example.com'", {
+    cwd: worktreeRepoCwd,
+    stdio: "pipe",
+  });
+  execSync("git config user.name 'Test User'", {
+    cwd: worktreeRepoCwd,
+    stdio: "pipe",
+  });
   await writeFile(path.join(worktreeRepoCwd, "README.md"), "# repo\n", "utf8");
   execSync("git add README.md", { cwd: worktreeRepoCwd, stdio: "pipe" });
   execSync("git -c commit.gpgsign=false commit -m 'init'", {
@@ -347,7 +375,9 @@ describe("Suite A: Core Fixes", () => {
           },
         }),
       });
-      const client = new DaemonClient({ url: `ws://127.0.0.1:${daemon.port}/ws` });
+      const client = new DaemonClient({
+        url: `ws://127.0.0.1:${daemon.port}/ws`,
+      });
       let mcp: McpClient | undefined;
       try {
         await client.connect();
@@ -363,6 +393,7 @@ describe("Suite A: Core Fixes", () => {
             port: daemon.port,
             agentId: caller.id,
           }),
+          readLocalCredential(daemon.paseoHome)!,
         );
         const created = await callToolStructured(mcp, "create_agent", {
           relationship: { kind: relationship },
@@ -456,7 +487,12 @@ describe("Suite A: Core Fixes", () => {
           modeId: "bypassPermissions",
         });
         mcp = await createMcpClient(
-          buildExpectedAgentMcpUrl({ host: "127.0.0.1", port: daemon.port, agentId: parent.id }),
+          buildExpectedAgentMcpUrl({
+            host: "127.0.0.1",
+            port: daemon.port,
+            agentId: parent.id,
+          }),
+          readLocalCredential(daemon.paseoHome)!,
         );
         const created = await callToolStructured(mcp, "create_agent", {
           relationship: { kind: "subagent" },
@@ -541,7 +577,9 @@ describe("Suite A: Core Fixes", () => {
           notifyOnFinish: true,
         });
         await waitForFinishWatchCleanup(daemonHandle, childId);
-        const notifications = daemonHandle.daemon.agentManager.getTimeline(parentAgentId).filter(
+        const notifications = (
+          await daemonHandle.daemon.agentManager.getTimeline(parentAgentId)
+        ).filter(
           (item) =>
             item.type === "tool_call" &&
             item.detail.type === "plain_text" &&
@@ -623,11 +661,12 @@ describe("Suite A: Core Fixes", () => {
       );
       agentId = snapshot.id;
 
-      const expectedUrl = buildExpectedAgentMcpUrl({
-        host: listenTarget!.host,
-        port: listenTarget!.port,
-        agentId,
-      });
+      const expectedUrl = new URL(
+        "/mcp/agents",
+        `http://${formatHostForHttpUrl(listenTarget!.host)}:${listenTarget!.port}`,
+      ).toString();
+      const expectedToken = daemonHandle.daemon.agentManager.getAgentMcpToken(agentId);
+      expect(expectedToken).toBeTruthy();
 
       const launchConfig = launchConfigsByProvider.claude
         ?.toReversed()
@@ -636,6 +675,7 @@ describe("Suite A: Core Fixes", () => {
         paseo: {
           type: "http",
           url: expectedUrl,
+          headers: { Authorization: `Bearer ${expectedToken!}` },
         },
       });
       expect(snapshot.config.mcpServers?.paseo).toBeUndefined();
@@ -650,7 +690,9 @@ describe("Suite A: Core Fixes", () => {
   test("create_agent accepts provider/model syntax", async () => {
     let agentId: string | null = null;
     try {
-      agentId = await createTopLevelAgent({ provider: "claude/claude-test-model" });
+      agentId = await createTopLevelAgent({
+        provider: "claude/claude-test-model",
+      });
       const snapshot = daemonHandle.daemon.agentManager.getAgent(agentId);
       expect(snapshot?.config.model).toBe("claude-test-model");
     } finally {
@@ -661,10 +703,9 @@ describe("Suite A: Core Fixes", () => {
   test("create_agent accepts provider features over MCP", async () => {
     let agentId: string | null = null;
     try {
-      agentId = await createTopLevelAgent({ settings: { features: { test_feature: true } } });
-      const internalSnapshot = daemonHandle.daemon.agentManager.getAgent(agentId);
-      expect(internalSnapshot?.config.featureValues).toEqual({ test_feature: true });
-
+      agentId = await createTopLevelAgent({
+        settings: { features: { test_feature: true } },
+      });
       const status = await callToolStructured(topLevelClient, "get_agent_status", { agentId });
       const snapshot = z.record(z.string(), z.unknown()).parse(status.snapshot);
       expectAgentFeatureValue(snapshot, "test_feature", true);
@@ -680,9 +721,6 @@ describe("Suite A: Core Fixes", () => {
         provider: "claude/claude-test-model",
         settings: { features: { test_feature: true } },
       });
-      const internalSnapshot = daemonHandle.daemon.agentManager.getAgent(agentId);
-      expect(internalSnapshot?.config.featureValues).toEqual({ test_feature: true });
-
       const status = await callToolStructured(topLevelClient, "get_agent_status", { agentId });
       const snapshot = z.record(z.string(), z.unknown()).parse(status.snapshot);
       expectAgentFeatureValue(snapshot, "test_feature", true);
@@ -694,15 +732,14 @@ describe("Suite A: Core Fixes", () => {
   test("update_agent updates provider features over MCP", async () => {
     let agentId: string | null = null;
     try {
-      agentId = await createTopLevelAgent({ settings: { features: { test_feature: false } } });
+      agentId = await createTopLevelAgent({
+        settings: { features: { test_feature: false } },
+      });
       const updated = await callToolStructured(topLevelClient, "update_agent", {
         agentId,
         settings: { features: { test_feature: true } },
       });
       expect(updated.success).toBe(true);
-      const internalSnapshot = daemonHandle.daemon.agentManager.getAgent(agentId);
-      expect(internalSnapshot?.config.featureValues).toEqual({ test_feature: true });
-
       const status = await callToolStructured(topLevelClient, "get_agent_status", { agentId });
       const snapshot = z.record(z.string(), z.unknown()).parse(status.snapshot);
       expectAgentFeatureValue(snapshot, "test_feature", true);
@@ -851,7 +888,9 @@ describe("Suite B: Terminal Tools", () => {
       });
       terminalId = str(created.id);
 
-      await callToolStructured(agentScopedClient, "kill_terminal", { terminalId });
+      await callToolStructured(agentScopedClient, "kill_terminal", {
+        terminalId,
+      });
       terminalId = null;
 
       const listed = await waitFor({
@@ -949,7 +988,9 @@ describe("Suite C: Schedule Tools", () => {
         archiveOnFinish: false,
       });
       expect(recreated.id).toBe(scheduleId);
-      expect(recreated.target).toMatchObject({ config: { archiveOnFinish: false } });
+      expect(recreated.target).toMatchObject({
+        config: { archiveOnFinish: false },
+      });
 
       for (const archiveOnFinish of [true, false]) {
         const updated = await callToolStructured(topLevelClient, "update_schedule", {
@@ -1005,13 +1046,17 @@ describe("Suite C: Schedule Tools", () => {
       });
       scheduleId = str(created.id);
 
-      await callToolStructured(topLevelClient, "pause_schedule", { id: scheduleId });
+      await callToolStructured(topLevelClient, "pause_schedule", {
+        id: scheduleId,
+      });
       const paused = await callToolStructured(topLevelClient, "inspect_schedule", {
         id: scheduleId,
       });
       expect(paused.status).toBe("paused");
 
-      await callToolStructured(topLevelClient, "resume_schedule", { id: scheduleId });
+      await callToolStructured(topLevelClient, "resume_schedule", {
+        id: scheduleId,
+      });
       const resumed = await callToolStructured(topLevelClient, "inspect_schedule", {
         id: scheduleId,
       });
@@ -1032,7 +1077,9 @@ describe("Suite C: Schedule Tools", () => {
       });
       scheduleId = str(created.id);
 
-      await callToolStructured(topLevelClient, "delete_schedule", { id: scheduleId });
+      await callToolStructured(topLevelClient, "delete_schedule", {
+        id: scheduleId,
+      });
       scheduleId = null;
 
       const listed = await callToolStructured(topLevelClient, "list_schedules");
@@ -1082,16 +1129,18 @@ describe("Suite C: Schedule Tools", () => {
     }
   });
 
-  test("create_heartbeat without callerAgentId throws", async () => {
-    await expectToolError(
-      topLevelClient,
-      "create_heartbeat",
-      {
-        prompt: "say hello",
-        cron: "*/5 * * * *",
-      },
-      /requires an agent-scoped session/i,
-    );
+  test("create_heartbeat is omitted without callerAgentId", async () => {
+    const listed = await topLevelClient.listTools();
+    expect(listed.tools.some((tool) => tool.name === "create_heartbeat")).toBe(false);
+    await expect(
+      topLevelClient.callTool({
+        name: "create_heartbeat",
+        args: {
+          prompt: "say hello",
+          cron: "*/5 * * * *",
+        },
+      }),
+    ).rejects.toThrow(/create_heartbeat/i);
   });
 });
 
@@ -1126,6 +1175,38 @@ describe("Suite D: Provider Tools", () => {
 });
 
 describe("Suite E: Workspace Tools", () => {
+  test.each([false, true])(
+    "archive_workspace respects force=%s for untracked files",
+    async (force) => {
+      const created = await callToolStructured(topLevelClient, "create_workspace", {
+        isolation: "worktree",
+        path: worktreeRepoCwd,
+        baseBranch: "main",
+        branchName: `parity-archive-${force}`,
+      });
+      const cwd = str(created.cwd);
+      const file = path.join(cwd, "untracked.txt");
+      await writeFile(file, "keep this file");
+
+      const result = await callToolStructured(topLevelClient, "archive_workspace", {
+        workspaceId: str(created.workspaceId),
+        ...(force ? { force } : {}),
+      });
+      expect(result.removedDirectory).toBe(force);
+      if (force) {
+        await expect(readFile(file, "utf8")).rejects.toMatchObject({
+          code: "ENOENT",
+        });
+      } else {
+        expect(result.directoryLeftBehind).toEqual({
+          path: cwd,
+          reason: "The worktree has uncommitted changes.",
+        });
+        await expect(readFile(file, "utf8")).resolves.toBe("keep this file");
+      }
+    },
+  );
+
   test("background worktree creation, discovery and archive use ordinary workspace ownership", async () => {
     const created = await callToolStructured(topLevelClient, "create_workspace", {
       isolation: "worktree",
@@ -1156,6 +1237,7 @@ describe("Suite E: Workspace Tools", () => {
       const agentId = str(child.agentId);
       const workerClient = await createMcpClient(
         `http://127.0.0.1:${daemonHandle.port}/mcp/agents?callerAgentId=${agentId}`,
+        readLocalCredential(daemonHandle.paseoHome)!,
       );
       let terminalId: string;
       try {
@@ -1208,6 +1290,7 @@ describe("Suite E: Workspace Tools", () => {
       });
       scoped = await createMcpClient(
         `http://127.0.0.1:${daemonHandle.port}/mcp/agents?callerAgentId=${str(parent.agentId)}`,
+        readLocalCredential(daemonHandle.paseoHome)!,
       );
       const inherited = await callToolStructured(scoped, "create_workspace", {
         isolation: "local",
@@ -1230,7 +1313,9 @@ describe("Suite E: Workspace Tools", () => {
       });
       ownedWorkspaces.push(str(worktree.workspaceId));
       expect(worktree.parentWorkspaceId).toBe(parentWorkspaceId);
-      const client = new DaemonClient({ url: `ws://127.0.0.1:${daemonHandle.port}/ws` });
+      const client = new DaemonClient({
+        url: `ws://127.0.0.1:${daemonHandle.port}/ws`,
+      });
       try {
         await client.connect();
         const created = await client.createWorkspace({
@@ -1277,19 +1362,34 @@ describe("Suite E: Workspace Tools", () => {
     });
 
     let scoped: McpClient | null = null;
-    const daemonClient = new DaemonClient({ url: `ws://127.0.0.1:${daemonHandle.port}/ws` });
+    const daemonClient = new DaemonClient({
+      url: `ws://127.0.0.1:${daemonHandle.port}/ws`,
+    });
     try {
       const listedBefore = await callToolStructured(topLevelClient, "list_workspaces", {});
       expect(recordArr(listedBefore.workspaces)).toContainEqual(
         expect.objectContaining({
           workspaceId,
-          title: "Metadata flow",
-          metadata: {
-            issues: ["https://github.com/getpaseo/paseo/issues/10"],
-            body: "Initial body",
-          },
+          name: "Metadata flow",
+          hasMetadata: true,
         }),
       );
+      const listedBeforeRow = recordArr(listedBefore.workspaces).find(
+        (entry) => entry.workspaceId === workspaceId,
+      );
+      expect(listedBeforeRow).not.toHaveProperty("metadata");
+
+      const inspectedBefore = await callToolStructured(topLevelClient, "inspect_workspace", {
+        workspaceId,
+      });
+      expect(inspectedBefore).toMatchObject({
+        workspaceId,
+        title: "Metadata flow",
+        metadata: {
+          issues: ["https://github.com/getpaseo/paseo/issues/10"],
+          body: "Initial body",
+        },
+      });
 
       const child = await callToolStructured(topLevelClient, "create_agent", {
         workspaceId,
@@ -1299,6 +1399,7 @@ describe("Suite E: Workspace Tools", () => {
       });
       scoped = await createMcpClient(
         `http://127.0.0.1:${daemonHandle.port}/mcp/agents?callerAgentId=${str(child.agentId)}`,
+        readLocalCredential(daemonHandle.paseoHome)!,
       );
 
       // Omit workspaceId to update caller's workspace; clear body with null and update issues.
@@ -1324,17 +1425,24 @@ describe("Suite E: Workspace Tools", () => {
         },
       });
 
+      const inspectedScoped = await callToolStructured(scoped, "inspect_workspace", {});
+      expect(inspectedScoped).toMatchObject({
+        workspaceId,
+        title: "Metadata flow",
+        metadata: {
+          issues: [
+            "https://github.com/getpaseo/paseo/issues/10",
+            "https://github.com/getpaseo/paseo/issues/20",
+          ],
+          notes: "Added second issue",
+        },
+      });
+
       const listedAfter = await callToolStructured(topLevelClient, "list_workspaces", {});
       expect(recordArr(listedAfter.workspaces)).toContainEqual(
         expect.objectContaining({
           workspaceId,
-          metadata: {
-            issues: [
-              "https://github.com/getpaseo/paseo/issues/10",
-              "https://github.com/getpaseo/paseo/issues/20",
-            ],
-            notes: "Added second issue",
-          },
+          hasMetadata: true,
         }),
       );
 
@@ -1377,6 +1485,7 @@ describe("Suite E: Workspace Tools", () => {
     expect(background(callerId)).toBe(true);
     const scoped = await createMcpClient(
       `http://127.0.0.1:${daemonHandle.port}/mcp/agents?callerAgentId=${callerId}`,
+      readLocalCredential(daemonHandle.paseoHome)!,
     );
     const ownedWorkspaces: string[] = [];
     try {
@@ -1425,7 +1534,9 @@ describe("Suite E: Workspace Tools", () => {
         },
       }),
     });
-    const client = new DaemonClient({ url: `ws://127.0.0.1:${daemon.port}/ws` });
+    const client = new DaemonClient({
+      url: `ws://127.0.0.1:${daemon.port}/ws`,
+    });
     let mcp: McpClient | undefined;
     try {
       await client.connect();
@@ -1436,7 +1547,12 @@ describe("Suite E: Workspace Tools", () => {
         modeId: "bypassPermissions",
       });
       mcp = await createMcpClient(
-        buildExpectedAgentMcpUrl({ host: "127.0.0.1", port: daemon.port, agentId: caller.id }),
+        buildExpectedAgentMcpUrl({
+          host: "127.0.0.1",
+          port: daemon.port,
+          agentId: caller.id,
+        }),
+        readLocalCredential(daemon.paseoHome)!,
       );
       const created = await callToolStructured(mcp, "create_agent", {
         relationship: { kind: "subagent" },

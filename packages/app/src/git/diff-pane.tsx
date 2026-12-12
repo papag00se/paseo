@@ -18,25 +18,23 @@ import {
 import { StyleSheet, withUnistyles } from "react-native-unistyles";
 import type { Theme } from "@/styles/theme";
 import { useIsCompactFormFactor } from "@/constants/layout";
-import {
-  AlignJustify,
-  ArrowRight,
-  ChevronDown,
-  Columns2,
-  ExternalLink,
-  ListChevronsDownUp,
-  ListChevronsUpDown,
-  Maximize,
-  MoreHorizontal,
-  Pilcrow,
-  RotateCw,
-  WrapText,
-} from "lucide-react-native";
+import AlignJustify from "lucide-react-native/icons/text-align-justify";
+import ArrowRight from "lucide-react-native/icons/arrow-right";
+import ChevronDown from "lucide-react-native/icons/chevron-down";
+import Columns2 from "lucide-react-native/icons/columns-2";
+import ExternalLink from "lucide-react-native/icons/external-link";
+import ListChevronsDownUp from "lucide-react-native/icons/list-chevrons-down-up";
+import ListChevronsUpDown from "lucide-react-native/icons/list-chevrons-up-down";
+import Maximize from "lucide-react-native/icons/maximize";
+import MoreHorizontal from "lucide-react-native/icons/ellipsis";
+import Pilcrow from "lucide-react-native/icons/pilcrow";
+import RotateCw from "lucide-react-native/icons/rotate-cw";
+import WrapText from "lucide-react-native/icons/text-wrap";
 import { type ParsedDiffFile } from "@/git/use-diff-query";
 import type { ChangesState } from "@/panels/changes/state";
 import { defaultChangesState } from "@/panels/changes/state";
 import { ReviewCommentSheet, ReviewFeedbackAction } from "@/review";
-import { DiffDocument, type WorkingDiffMode } from "@/git/diff-document";
+import { DiffDocument, useDiffScrollStateRef, type WorkingDiffMode } from "@/git/diff-document";
 import { ChangedFilesTree } from "@/git/changed-files-tree";
 import { JUMP_TO_FILE_CLEARANCE, JumpToFile } from "@/git/jump-to-file";
 import {
@@ -96,8 +94,9 @@ import type { CheckoutStatusPayload } from "@/git/use-status-query";
 import { DiffTooLargeState } from "@/git/diff-too-large-state";
 import { useWorkspaceFileActions } from "@/workspace/file-actions";
 import { PullRequestStateIcon } from "@/git/pull-request-state-icon";
-import { openExternalUrl } from "@/utils/open-external-url";
+import { openForgeUrl } from "@/git/open-forge-url";
 import { openWorkspacePullRequest } from "@/workspace-tabs/open-supporting-view";
+import { useRetainedPanelActive } from "@/components/retained-panel";
 import type { PullRequestOpenLocation } from "@/hooks/use-settings";
 
 export type { GitActionId, GitAction, GitActions } from "@/git/policy";
@@ -145,7 +144,9 @@ function useDiscardChangesAction({
     async (path: string, oldPath?: string) => {
       const confirmed = await confirmDialog({
         title: t("workspace.fileActions.confirmRevert.title"),
-        message: t("workspace.fileActions.confirmRevert.message", { name: path }),
+        message: t("workspace.fileActions.confirmRevert.message", {
+          name: path,
+        }),
         confirmLabel: t("workspace.fileActions.confirmRevert.confirm"),
         cancelLabel: t("workspace.fileActions.confirmRevert.cancel"),
         destructive: true,
@@ -279,7 +280,9 @@ type PressableStyleFn = (
   state: PressableStateCallbackType & { hovered?: boolean; open?: boolean },
 ) => StyleProp<ViewStyle>;
 
-const foregroundMutedIconColorMapping = (theme: Theme) => ({ color: theme.colors.foregroundMuted });
+const foregroundMutedIconColorMapping = (theme: Theme) => ({
+  color: theme.colors.foregroundMuted,
+});
 
 const ThemedLoadingSpinner = withUnistyles(LoadingSpinner);
 const ThemedAlignJustify = withUnistyles(AlignJustify);
@@ -397,7 +400,13 @@ export function DiffModeMenu({
           return (
             <>
               <Text style={toolbarLabelTriggerTextStyle(highlighted)} numberOfLines={1}>
-                {{ all: allLabel, uncommitted: uncommittedLabel, base: committedLabel }[diffMode]}
+                {
+                  {
+                    all: allLabel,
+                    uncommitted: uncommittedLabel,
+                    base: committedLabel,
+                  }[diffMode]
+                }
               </Text>
               <ToolbarLabelTriggerIcon>
                 <ThemedChevronDown size={12} uniProps={extraMutedIconColorMapping} />
@@ -554,6 +563,7 @@ interface ChangesPullRequestLinkModel extends Pick<PrHint, "forge" | "number" | 
 
 interface ChangesRepositoryToolbarModel {
   baseRef: string | null;
+  hasRemote: boolean;
   isWorktree: boolean;
   branchName: string | null;
   cwd: string;
@@ -582,6 +592,7 @@ interface ChangesHeaderProps {
 
 interface BuildChangesHeaderModelInput {
   baseRef: string | null;
+  hasRemote: boolean;
   isWorktree: boolean;
   branchName: string | null;
   committedDescription?: string;
@@ -607,6 +618,7 @@ function buildChangesHeaderModel(input: BuildChangesHeaderModelInput): {
   return {
     repository: {
       baseRef: input.baseRef,
+      hasRemote: input.hasRemote,
       isWorktree: input.isWorktree,
       branchName: input.branchName,
       cwd: input.cwd,
@@ -755,6 +767,7 @@ function ChangesRepositoryToolbar({
               workspaceId={model.workspaceId}
               cwd={model.cwd}
               baseRef={model.baseRef}
+              hasRemote={model.hasRemote}
             />
           </>
         ) : null}
@@ -790,7 +803,7 @@ function ChangesPullRequestLink({ model }: { model: ChangesPullRequestLinkModel 
           return (
             <>
               <ToolbarLabelTriggerIcon>
-                <PullRequestStateIcon state={model.state} size={14} strokeWidth={1.5} />
+                <PullRequestStateIcon state={model.state} size={14} />
               </ToolbarLabelTriggerIcon>
               <Text style={toolbarLabelTriggerTextStyle(highlighted)}>{label}</Text>
             </>
@@ -813,9 +826,11 @@ function ChangesPullRequestExternalLink({
 }) {
   const { t } = useTranslation();
   const presentation = getForgePresentation(model.forge);
-  const label = t("workspace.git.pr.actions.openOn", { brand: presentation.brandLabel });
+  const label = t("workspace.git.pr.actions.openOn", {
+    brand: presentation.brandLabel,
+  });
   const handlePress = useCallback(() => {
-    void openExternalUrl(model.url);
+    void openForgeUrl(model.url);
   }, [model.url]);
   return (
     <ToolbarButton
@@ -826,7 +841,6 @@ function ChangesPullRequestExternalLink({
     >
       <ThemedExternalLink
         size={paneContentToolbarIconSize(compact)}
-        strokeWidth={1.5}
         uniProps={extraMutedIconColorMapping}
       />
     </ToolbarButton>
@@ -1164,6 +1178,7 @@ function ChangesDiffOptions({ options }: { options: ChangesToolbarDiffOptions })
 const ThemedRotateCw = withUnistyles(RotateCw);
 
 interface DiffBodyContentProps {
+  active: boolean;
   isStatusLoading: boolean;
   statusErrorMessage: string | null;
   notGit: boolean;
@@ -1173,13 +1188,14 @@ interface DiffBodyContentProps {
   hasChanges: boolean;
   emptyMessage: string;
   emptyAction: ChangesEmptyAction | null;
-  children: ReactElement;
+  children: ReactNode;
   loadingLabel: string;
   checkingRepositoryLabel: string;
   notRepositoryLabel: string;
 }
 
 function DiffBodyContent({
+  active,
   isStatusLoading,
   statusErrorMessage,
   notGit,
@@ -1258,6 +1274,9 @@ function DiffBodyContent({
       </View>
     );
   }
+  if (!active) {
+    return null;
+  }
   return children;
 }
 
@@ -1295,7 +1314,10 @@ function computeChangesEmptyAction(input: {
     return null;
   }
   if (input.diffMode === "base" && input.status.isDirty) {
-    return { label: input.seeUncommittedLabel, onPress: input.selectUncommitted };
+    return {
+      label: input.seeUncommittedLabel,
+      onPress: input.selectUncommitted,
+    };
   }
   if (input.diffMode === "uncommitted" && (input.status.aheadBehind?.ahead ?? 0) > 0) {
     return { label: input.seeCommittedLabel, onPress: input.selectBase };
@@ -1364,10 +1386,16 @@ function buildForgeSetupMessage(input: {
     return input.t("workspace.git.forgeSetup.generic", { brand: brandLabel });
   }
   if (input.action === "install_cli") {
-    return input.t("workspace.git.forgeSetup.installCli", { cli: signInCli, brand: brandLabel });
+    return input.t("workspace.git.forgeSetup.installCli", {
+      cli: signInCli,
+      brand: brandLabel,
+    });
   }
   const command = buildForgeSignInCommand(input.forge, input.host);
-  return input.t("workspace.git.forgeSetup.signIn", { command, brand: brandLabel });
+  return input.t("workspace.git.forgeSetup.signIn", {
+    command,
+    brand: brandLabel,
+  });
 }
 
 function buildToggleButtonStyle(
@@ -1534,7 +1562,11 @@ function useDiffTabNavigation({
     [openTab],
   );
   const persistenceKey = useMemo(
-    () => buildWorkspaceTabPersistenceKey({ serverId, workspaceId: workspaceId ?? cwd }),
+    () =>
+      buildWorkspaceTabPersistenceKey({
+        serverId,
+        workspaceId: workspaceId ?? cwd,
+      }),
     [cwd, serverId, workspaceId],
   );
   const openDiff = useCallback(() => {
@@ -1566,6 +1598,56 @@ function useDiffTabNavigation({
   };
 }
 
+function resolveSurfaceActive(panelActive: boolean, enabled: boolean | undefined): boolean {
+  return panelActive && enabled !== false;
+}
+
+function useDiffDocumentFocusState(input: {
+  focusPath?: string;
+  focusRequestId?: number;
+  presentation: ChangesPresentation;
+  onSelectDiffFile?: (path: string) => void;
+}) {
+  const { focusPath, focusRequestId, presentation, onSelectDiffFile } = input;
+  const [localFocusRequest, setLocalFocusRequest] = useState<{
+    path: string;
+    revision: number;
+  } | null>(null);
+  const [consumedFocusKey, setConsumedFocusKey] = useState<string | null>(null);
+  const externalFocusRequest = useMemo(
+    () => (focusPath ? { path: focusPath, revision: focusRequestId ?? 0 } : null),
+    [focusPath, focusRequestId],
+  );
+  const documentFocusRequest =
+    localFocusRequest &&
+    (!externalFocusRequest || localFocusRequest.revision >= externalFocusRequest.revision)
+      ? localFocusRequest
+      : externalFocusRequest;
+  const pendingFocusRequest =
+    documentFocusRequest &&
+    `${documentFocusRequest.revision}:${documentFocusRequest.path}` !== consumedFocusKey
+      ? documentFocusRequest
+      : null;
+  const handleSelectTreeFile = useCallback(
+    (path: string) => {
+      if (presentation === "tree" && onSelectDiffFile) {
+        onSelectDiffFile(path);
+        return;
+      }
+      setLocalFocusRequest((current) => ({
+        path,
+        revision: Math.max(Date.now(), (current?.revision ?? 0) + 1),
+      }));
+    },
+    [onSelectDiffFile, presentation],
+  );
+  return {
+    pendingFocusRequest,
+    handleSelectTreeFile,
+    onFocusConsumed: setConsumedFocusKey,
+  };
+}
+
 export function ChangesSurface({
   serverId,
   workspaceId,
@@ -1583,6 +1665,7 @@ export function ChangesSurface({
 }: ChangesSurfaceProps) {
   const { settings: appSettings } = useAppSettings();
   const { preferences, updatePreferences } = useChangesPreferences();
+  const isActive = resolveSurfaceActive(useRetainedPanelActive(), enabled);
   const { t } = useTranslation();
   const isMobile = useIsCompactFormFactor();
   const canUseSplitLayout = isWeb && !isMobile;
@@ -1624,7 +1707,11 @@ export function ChangesSurface({
   const codeFontSize = appSettings.codeFontSize;
 
   const toast = useToast();
-  const fileActions = useWorkspaceFileActions({ serverId, workspaceId, workspaceRoot: cwd });
+  const fileActions = useWorkspaceFileActions({
+    serverId,
+    workspaceId,
+    workspaceRoot: cwd,
+  });
   const {
     openDiff: handleOpenDiff,
     openCommit: handleCommitPress,
@@ -1684,7 +1771,7 @@ export function ChangesSurface({
     workspaceId: workspaceId ?? undefined,
     cwd,
     ignoreWhitespace: preferences.hideWhitespace,
-    enabled: enabled !== false,
+    enabled: isActive,
   });
   usePublishWorkingDiffAttachment({
     serverId,
@@ -1766,38 +1853,22 @@ export function ChangesSurface({
     branch: currentBranchName,
     diffMode,
   });
-  const [localFocusRequest, setLocalFocusRequest] = useState<{
-    path: string;
-    revision: number;
-  } | null>(null);
-  const externalFocusRequest = useMemo(
-    () => (focusPath ? { path: focusPath, revision: focusRequestId ?? 0 } : null),
-    [focusPath, focusRequestId],
-  );
-  const documentFocusRequest =
-    localFocusRequest &&
-    (!externalFocusRequest || localFocusRequest.revision >= externalFocusRequest.revision)
-      ? localFocusRequest
-      : externalFocusRequest;
-  const handleSelectTreeFile = useCallback(
-    (path: string) => {
-      if (presentation === "tree" && onSelectDiffFile) {
-        onSelectDiffFile(path);
-        return;
-      }
-      setLocalFocusRequest((current) => ({
-        path,
-        revision: Math.max(Date.now(), (current?.revision ?? 0) + 1),
-      }));
-    },
-    [onSelectDiffFile, presentation],
+  const { pendingFocusRequest, handleSelectTreeFile, onFocusConsumed } = useDiffDocumentFocusState({
+    focusPath,
+    focusRequestId,
+    presentation,
+    onSelectDiffFile,
+  });
+  const diffScrollStateRef = useDiffScrollStateRef(
+    `${serverId}:${cwd}:${diffMode}:${baseRef ?? ""}:${preferences.hideWhitespace}`,
   );
   const workingMode = useMemo(
     () => ({
       kind: "working" as const,
       reviewActions,
-      focusPath: documentFocusRequest?.path,
-      focusRequestId: documentFocusRequest?.revision,
+      focusPath: pendingFocusRequest?.path,
+      focusRequestId: pendingFocusRequest?.revision,
+      onFocusConsumed,
       workspaceFileDragScope: workspaceId ? { serverId, workspaceId } : undefined,
       onOpenFile,
       onOpenToSide,
@@ -1815,8 +1886,9 @@ export function ChangesSurface({
     }),
     [
       reviewActions,
-      documentFocusRequest?.path,
-      documentFocusRequest?.revision,
+      pendingFocusRequest?.path,
+      pendingFocusRequest?.revision,
+      onFocusConsumed,
       serverId,
       workspaceId,
       onOpenFile,
@@ -1862,6 +1934,7 @@ export function ChangesSurface({
   );
   const { gitActions, branchLabel, commitMessageModal } = useGitActions({
     serverId,
+    workspaceId,
     cwd,
     icons: GIT_ACTION_ICONS,
   });
@@ -1883,6 +1956,7 @@ export function ChangesSurface({
   const diffContent: ReactElement = (
     <View style={styles.diffContainer}>
       <DiffBodyContent
+        active={isActive}
         isStatusLoading={isStatusLoading}
         statusErrorMessage={statusErrorMessage}
         notGit={notGit}
@@ -1898,6 +1972,7 @@ export function ChangesSurface({
       >
         <DiffDocument
           files={files}
+          scrollStateRef={diffScrollStateRef}
           contentInsetBottom={floatingActionsClearance(
             [jumpToFileInset, reviewFeedback.clearance],
             bottomInset,
@@ -1909,7 +1984,7 @@ export function ChangesSurface({
       </DiffBodyContent>
       <ReviewFeedbackAction
         bottomOffset={jumpToFileInset}
-        enabled={enabled}
+        enabled={isActive}
         hasDiff={presentation !== "tree"}
         model={reviewFeedback.model}
         state={reviewFeedback.state}
@@ -1988,6 +2063,7 @@ export function ChangesSurface({
     () =>
       buildChangesHeaderModel({
         baseRef: baseRef ?? null,
+        hasRemote: status?.isGit === true && status.hasRemote,
         isWorktree: isManagedWorktree(status),
         branchName: currentBranchName,
         committedDescription: committedDiffDescription,
@@ -2061,7 +2137,7 @@ export function ChangesSurface({
       </View>
 
       <ReviewCommentSheet
-        enabled={enabled}
+        enabled={isActive}
         editor={reviewActions.sheetEditor}
         reviewActions={reviewActions}
         onChangeBody={reviewActions.onChangeEditorBody}

@@ -11,14 +11,12 @@ import React, {
 import { Text, View, type PressableStateCallbackType } from "react-native";
 import { PressHighlight } from "@/components/ui/press-highlight";
 import { ToolbarButton } from "@/components/ui/pane-content-toolbar";
-import {
-  ChevronDown,
-  ChevronRight,
-  FolderPlus,
-  MoreVertical,
-  Pencil,
-  Trash2,
-} from "lucide-react-native";
+import ChevronDown from "lucide-react-native/icons/chevron-down";
+import ChevronRight from "lucide-react-native/icons/chevron-right";
+import FolderPlus from "lucide-react-native/icons/folder-plus";
+import MoreVertical from "lucide-react-native/icons/ellipsis-vertical";
+import Pencil from "lucide-react-native/icons/pencil";
+import Trash2 from "lucide-react-native/icons/trash";
 import { StyleSheet, withUnistyles } from "react-native-unistyles";
 import { AdaptiveModalSheet } from "@/components/adaptive-modal-sheet";
 import type { DraggableListDragHandleProps } from "@/components/draggable-list.types";

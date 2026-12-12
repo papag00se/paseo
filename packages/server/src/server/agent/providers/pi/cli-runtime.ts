@@ -106,8 +106,12 @@ class PiCliRuntimeSession implements PiRuntimeSession {
     process.onMessage((message) => {
       this.emit(message as PiRuntimeEvent);
     });
-    process.onExit(({ error }) => {
-      this.emit({ type: "process_exit", error: error.message });
+    process.onExit(({ error, stopTimedOut }) => {
+      this.emit({
+        type: "process_exit",
+        error: error.message,
+        ...(stopTimedOut ? { stopTimedOut } : {}),
+      });
     });
   }
 
@@ -126,23 +130,31 @@ class PiCliRuntimeSession implements PiRuntimeSession {
     message: string,
     images?: Array<{ type: "image"; data: string; mimeType: string }>,
   ): Promise<PiPromptAck> {
-    // Pi acknowledges only after preflight, which can compact a large saved
-    // conversation or execute an extension command. Process exit and close still reject it.
+    // Pi acknowledges only after extension preflight, which can wait for user input, compact a
+    // large saved conversation or execute an extension command. Process exit and close still reject it.
     const { id: requestId, promise } = this.options.process.startRequest(
       {
         type: "prompt",
         message,
         ...(images?.length ? { images } : {}),
-        // Queue into a run started by Pi before it reports agent_start.
+        // Pi can be busy with a run it started itself (an extension message, a background
+        // result) before it reports agent_start. It rejects a bare prompt then; followUp queues
+        // the prompt into that run. Pi ignores the option when it is idle.
         streamingBehavior: "followUp",
       },
       JSONL_RPC_NO_TIMEOUT,
     );
     const data = await promise;
     if (typeof data === "object" && data !== null && !Array.isArray(data)) {
-      const { agentInvoked } = data as Record<string, unknown>;
+      const { agentInvoked, disposition } = data as Record<string, unknown>;
       if (typeof agentInvoked === "boolean") {
         return { requestId, agentInvoked };
+      }
+      if (disposition === "handled") {
+        return { requestId, handledByExtension: true };
+      }
+      if (disposition === "started" || disposition === "queued") {
+        return { requestId, agentInvoked: true };
       }
     }
     return { requestId };
@@ -159,8 +171,8 @@ class PiCliRuntimeSession implements PiRuntimeSession {
     });
   }
 
-  async clearQueue(): Promise<void> {
-    await this.requestStopWork({ type: "clear_queue" });
+  async clearQueue(canRetire?: () => boolean): Promise<void> {
+    await this.requestStopWork({ type: "clear_queue" }, canRetire);
   }
 
   async compact(customInstructions?: string): Promise<void> {
@@ -174,8 +186,8 @@ class PiCliRuntimeSession implements PiRuntimeSession {
     await this.request({ type: "set_auto_compaction", enabled });
   }
 
-  async abort(): Promise<void> {
-    await this.requestStopWork({ type: "abort" });
+  async abort(canRetire?: () => boolean): Promise<void> {
+    await this.requestStopWork({ type: "abort" }, canRetire);
   }
 
   async getState(): Promise<PiSessionState> {
@@ -209,7 +221,11 @@ class PiCliRuntimeSession implements PiRuntimeSession {
   }
 
   async setModel(provider: string, modelId: string): Promise<PiModel> {
-    return (await this.request({ type: "set_model", provider, modelId })) as PiModel;
+    return (await this.request({
+      type: "set_model",
+      provider,
+      modelId,
+    })) as PiModel;
   }
 
   async setThinkingLevel(level: string): Promise<void> {
@@ -223,7 +239,9 @@ class PiCliRuntimeSession implements PiRuntimeSession {
     // supported Oh My Pi floor includes `get_session_stats`.
     let stats: PiSessionStats | undefined;
     try {
-      stats = (await this.request({ type: "get_session_stats" })) as PiSessionStats;
+      stats = (await this.request({
+        type: "get_session_stats",
+      })) as PiSessionStats;
     } catch {
       // get_session_stats not supported by this binary — will try get_state below
     }
@@ -249,7 +267,9 @@ class PiCliRuntimeSession implements PiRuntimeSession {
   }
 
   async getCommands(): Promise<PiRpcSlashCommand[]> {
-    const data = (await this.request({ type: this.options.commandsRpcName })) as {
+    const data = (await this.request({
+      type: this.options.commandsRpcName,
+    })) as {
       commands?: PiRpcSlashCommand[];
     };
     return data.commands ?? [];
@@ -263,7 +283,11 @@ class PiCliRuntimeSession implements PiRuntimeSession {
     id: string,
     response: { value?: string; confirmed?: boolean; cancelled?: boolean },
   ): void {
-    this.options.process.send({ type: "extension_ui_response", id, ...response });
+    this.options.process.send({
+      type: "extension_ui_response",
+      id,
+      ...response,
+    });
   }
 
   cancelExtensionUiRequest(id: string): void {
@@ -278,8 +302,8 @@ class PiCliRuntimeSession implements PiRuntimeSession {
     return this.options.process.request(command, timeoutMs);
   }
 
-  private requestStopWork(command: PiRpcCommand): Promise<void> {
-    return this.options.process.requestStopWork(command);
+  private requestStopWork(command: PiRpcCommand, canRetire?: () => boolean): Promise<void> {
+    return this.options.process.requestStopWork(command, { canRetire });
   }
 
   private async waitForCompletion(command: PiRpcCommand): Promise<void> {

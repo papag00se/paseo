@@ -7,7 +7,6 @@ on:
     paths:
       - "packages/desktop/**"
       - "plugins/**"
-      - "nix/**"
       - ".github/workflows/desktop-packages.yml"
   workflow_dispatch:
 

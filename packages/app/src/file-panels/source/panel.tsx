@@ -8,11 +8,8 @@ import {
   type ComponentType,
   type ReactNode,
 } from "react";
-import {
-  useFileText,
-  type PluginFilePanelProps,
-  type PluginFilePanelParams,
-} from "@getpaseo/plugin/client";
+import { useFileText, type PluginFilePanelParams } from "@getpaseo/plugin/client";
+import type { BuiltinFilePanelProps } from "../panels";
 import { Text, View } from "react-native";
 import { StyleSheet, withUnistyles } from "react-native-unistyles";
 import { useTranslation } from "react-i18next";
@@ -57,12 +54,12 @@ const MAX_EDITABLE_BYTES = 1024 * 1024;
 /** A rendered view of the file's text: the panel's Preview, shown instead of its source. */
 export interface TextFilePreviewProps {
   text: string;
-  params: PluginFilePanelProps["params"];
+  params: BuiltinFilePanelProps["params"];
   workspaceId: string;
-  host: PluginFilePanelProps["host"];
+  host: BuiltinFilePanelProps["host"];
 }
 
-type TextFilePanelProps = PluginFilePanelProps & {
+type TextFilePanelProps = BuiltinFilePanelProps & {
   /** The panel's Preview; with one, the toolbar switches between Preview and Source. */
   preview?: ComponentType<TextFilePreviewProps>;
 };
@@ -77,7 +74,7 @@ type TextFilePanelProps = PluginFilePanelProps & {
  */
 export function TextFilePanel(props: TextFilePanelProps) {
   const size = props.file.size;
-  const presentation = selectSourcePresentation({ size, platform: isWeb ? "web" : "native" });
+  const presentation = selectSourcePresentation({ size });
   if (presentation === "unsupported") return <TooLargeTextFile size={size} />;
   if (isWeb && size <= MAX_EDITABLE_BYTES) return <EditableTextFile {...props} />;
   return <ReadonlyTextFile {...props} presentation={presentation} />;
@@ -110,7 +107,10 @@ function useFileWrap(filename: string) {
     () => void updateSettings({ fileWrapLines: !enabled }),
     [enabled, updateSettings],
   );
-  return { preference, toggle: useMemo(() => ({ enabled, onToggle }), [enabled, onToggle]) };
+  return {
+    preference,
+    toggle: useMemo(() => ({ enabled, onToggle }), [enabled, onToggle]),
+  };
 }
 
 function TooLargeTextFile({ size }: { size: number }) {
@@ -137,7 +137,11 @@ function ReadonlyTextFile({
   const [view, setView] = useTextFileView(params, revision);
   const wrap = useFileWrap(params.path);
   const sourceLocation = useMemo(
-    () => ({ path: params.path, lineStart: params.lineStart, lineEnd: params.lineEnd }),
+    () => ({
+      path: params.path,
+      lineStart: params.lineStart,
+      lineEnd: params.lineEnd,
+    }),
     [params.lineEnd, params.lineStart, params.path],
   );
   if (text.status === "loading") return <FilePanelLoading />;
@@ -226,7 +230,11 @@ function EditableTextFile({
   const handleOverwrite = useCallback(() => void model.overwrite(), [model]);
   const handleRetry = useCallback(() => void model.reload(), [model]);
   const editorLocation = useMemo(
-    () => ({ path: params.path, lineStart: params.lineStart, lineEnd: params.lineEnd }),
+    () => ({
+      path: params.path,
+      lineStart: params.lineStart,
+      lineEnd: params.lineEnd,
+    }),
     [params.lineEnd, params.lineStart, params.path],
   );
 
@@ -319,7 +327,10 @@ function RetainedPreview({
   params,
   workspaceId,
   host,
-}: TextFilePreviewProps & { active: boolean; preview: ComponentType<TextFilePreviewProps> }) {
+}: TextFilePreviewProps & {
+  active: boolean;
+  preview: ComponentType<TextFilePreviewProps>;
+}) {
   const [shownText, setShownText] = useState(text);
   if (active && shownText !== text) setShownText(text);
   const previewText = active ? text : shownText;

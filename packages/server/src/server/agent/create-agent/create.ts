@@ -18,7 +18,7 @@ import type { AgentOwner } from "../agent-owner.js";
 import type { ProviderSnapshotManager } from "../provider-snapshot-manager.js";
 import { startCreatedAgentInitialPrompt } from "../agent-prompt.js";
 import { resolveCreateAgentTitles } from "../create-agent-title.js";
-import { resolveAgentPrompt } from "../prompt-attachments.js";
+import { resolveAgentPrompt, type ResolvedAgentPrompt } from "../prompt-attachments.js";
 import { normalizeClientMessageId, resolveClientMessageId } from "../../client-message-id.js";
 import { resolveRequiredProviderModel, type ResolvedProviderModel } from "../mcp-shared.js";
 import {
@@ -71,6 +71,7 @@ export interface CreateAgentFromSessionInput {
   outputSchema?: Record<string, unknown>;
   images?: Array<{ data: string; mimeType: string }>;
   attachments?: AgentAttachment[];
+  resolvedPrompt?: ResolvedAgentPrompt;
   labels: Record<string, string>;
   metadata?: CreateAgentOptions["metadata"];
   env?: Record<string, string>;
@@ -194,7 +195,10 @@ export async function createAgentCommand(
   let initialPromptStarted = false;
   let initialPromptError: unknown | null = null;
   if (input.kind === "mcp") {
-    input.onCreated?.({ agentId: snapshot.id, createdWorktree: resolved.createdWorktree ?? null });
+    input.onCreated?.({
+      agentId: snapshot.id,
+      createdWorktree: resolved.createdWorktree ?? null,
+    });
   }
   const notification =
     (input.kind === "session" || input.notifyOnFinish) &&
@@ -251,12 +255,15 @@ async function resolveSessionCreateAgent(
     modeId: resolvedCreateConfig.modeId,
     providerOptions: resolvedCreateConfig.providerOptions,
   };
-  const { prompt, uploadedImages } = await resolveAgentPrompt({
-    paseoHome: dependencies.paseoHome,
-    text: trimmedPrompt ?? "",
-    images: input.images,
-    attachments: input.attachments,
-  });
+  const { prompt, uploadedImages } =
+    input.resolvedPrompt ??
+    (await resolveAgentPrompt({
+      paseoHome: dependencies.paseoHome,
+      text: trimmedPrompt ?? "",
+      images: input.images,
+      attachments: input.attachments,
+      logger: dependencies.logger,
+    }));
   const hasPromptContent = Array.isArray(prompt) ? prompt.length > 0 : prompt.length > 0;
   const clientMessageId = normalizeClientMessageId(input.clientMessageId);
   const runOptions: AgentRunOptions | undefined =
@@ -271,6 +278,7 @@ async function resolveSessionCreateAgent(
   return {
     config: sessionConfig,
     createOptions: {
+      approveProjectResources: true,
       labels: input.labels,
       metadata: input.metadata,
       initialPrompt: trimmedPrompt,
@@ -319,12 +327,19 @@ async function resolveMcpCreateAgent(
   const intent = await resolveCreateAgentIntent({
     explicitWorkspaceId: createdWorkspaceId ?? input.workspaceId,
     caller: parentAgent
-      ? { id: parentAgent.id, cwd: parentAgent.cwd, workspaceId: parentAgent.workspaceId }
+      ? {
+          id: parentAgent.id,
+          cwd: parentAgent.cwd,
+          workspaceId: parentAgent.workspaceId,
+        }
       : null,
     labels: input.labels,
     childAgentDefaultLabels: input.callerContext?.childAgentDefaultLabels,
     legacyDetached: input.detached ?? false,
-    resolveWorkspace: async (workspaceId) => ({ workspaceId, cwd: resolvedCwd }),
+    resolveWorkspace: async (workspaceId) => ({
+      workspaceId,
+      cwd: resolvedCwd,
+    }),
     createWorkspace: async () => ({
       workspaceId: requireResolvedWorkspaceId(
         await ensureWorkspaceForMcpCreate(
@@ -523,7 +538,6 @@ function resolveChildAgentCwd(params: {
 interface CreateMcpWorktreeOptions {
   input: CreatePaseoWorktreeInput;
   createPaseoWorktree: CreatePaseoWorktreeWorkflowFn | undefined;
-  resolveDefaultBranch?: (repoRoot: string) => Promise<string>;
 }
 
 async function createMcpWorktree(
@@ -533,10 +547,7 @@ async function createMcpWorktree(
     if (!options.createPaseoWorktree) {
       throw new Error("Paseo worktree service is not configured");
     }
-    return await options.createPaseoWorktree(
-      options.input,
-      options.resolveDefaultBranch ? { resolveDefaultBranch: options.resolveDefaultBranch } : {},
-    );
+    return await options.createPaseoWorktree(options.input);
   } catch (error) {
     throw toWorktreeRequestError(error);
   }
@@ -572,7 +583,6 @@ async function resolveMcpCwd(params: {
   ) {
     throw new Error("baseBranch is required when creating a worktree");
   }
-  const baseBranch = worktree.baseBranch;
   const createdWorktree = await createMcpWorktree({
     input: {
       cwd: params.cwd,
@@ -580,6 +590,7 @@ async function resolveMcpCwd(params: {
       worktreeSlug: worktree.worktreeName,
       branchName: worktree.branchName,
       refName: worktree.refName,
+      baseBranch: worktree.baseBranch,
       action: worktree.action,
       githubPrNumber: worktree.githubPrNumber,
       firstAgentContext: { prompt: params.initialPrompt },
@@ -588,7 +599,6 @@ async function resolveMcpCwd(params: {
       worktreesRoot: dependencies.worktreesRoot,
     },
     createPaseoWorktree: dependencies.createPaseoWorktree,
-    resolveDefaultBranch: baseBranch ? async () => baseBranch : undefined,
   });
   return {
     resolvedCwd: createdWorktree.workspace.cwd,

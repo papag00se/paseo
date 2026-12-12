@@ -1,3 +1,12 @@
+import {
+  resolveBaseRefBranch,
+  resolveBaseRefInput,
+  resolveCheckoutBase,
+  resolveRepositoryDefaultBranch,
+  resolveTrackedBaseRef,
+  type BaseBranch,
+  type CheckoutBaseBranch,
+} from "./worktree-base-ref.js";
 import { MAX_RELAY_WEBSOCKET_MESSAGE_BYTES } from "@getpaseo/protocol/websocket-message-limit";
 import { resolve, dirname, basename } from "path";
 import {
@@ -44,7 +53,6 @@ import { areEquivalentPaths, normalizePathForComparison } from "./path.js";
 import { parseGitRevParsePath, resolveGitRevParsePath } from "./git-rev-parse-path.js";
 import { runGitCommand, type RunGitCommand } from "./run-git-command.js";
 import { readGitFileContents, readGitFileContentAtRef } from "./git-file-contents.js";
-import { unquoteGitPath } from "./git-quoted-path.js";
 import {
   isPaseoOwnedWorktreeCwd,
   readWorktreeRegistration,
@@ -638,31 +646,11 @@ async function tryResolveMergeBase(cwd: string, baseRef: string): Promise<string
   }
 }
 
-type FileStat = { additions: number; deletions: number; isBinary: boolean } | null;
-
-function normalizeNumstatPath(pathField: string): string {
-  if (/^"(?:\\.|[^"\\])*"$/.test(pathField)) {
-    return unquoteGitPath(pathField);
-  }
-
-  const braceRenameMatch = pathField.match(/^(.*)\{(.*) => (.*)\}(.*)$/);
-  if (braceRenameMatch) {
-    const [, prefix, , renamed, suffix] = braceRenameMatch;
-    // Moving out of a directory prints `src/{nested => }/a.ts`, so an empty
-    // destination leaves a separator from each side behind.
-    if (!renamed) {
-      return unquoteGitPath(`${prefix}${suffix.slice(1)}`);
-    }
-    return unquoteGitPath(`${prefix}${renamed}${suffix}`);
-  }
-
-  const inlineRenameMatch = pathField.match(/^(.*) => (.*)$/);
-  if (inlineRenameMatch) {
-    return unquoteGitPath(inlineRenameMatch[2] ?? pathField);
-  }
-
-  return unquoteGitPath(pathField);
-}
+type FileStat = {
+  additions: number;
+  deletions: number;
+  isBinary: boolean;
+} | null;
 
 // Parsed patches need a stable wire format regardless of terminal presentation settings.
 export const GIT_PATCH_FORMAT_ARGS = [
@@ -693,6 +681,32 @@ function isUnbornHeadDiffError(error: unknown): boolean {
   );
 }
 
+// With -z, a rename has an empty path in the counts field followed by the old
+// and new paths as separate NUL fields. Every other path is stored verbatim.
+function readNumstatEntry(
+  field: string,
+  fields: Iterator<string, undefined>,
+): { path: string; stat: FileStat } | null {
+  const parts = field.split("\t");
+  if (parts.length < 3) return null;
+  let path = parts.slice(2).join("\t");
+  if (!path) {
+    fields.next();
+    path = fields.next().value ?? "";
+    if (!path) return null;
+  }
+  if (parts[0] === "-" || parts[1] === "-") {
+    return { path, stat: { additions: 0, deletions: 0, isBinary: true } };
+  }
+  const additions = Number.parseInt(parts[0], 10);
+  const deletions = Number.parseInt(parts[1], 10);
+  const stat =
+    Number.isNaN(additions) || Number.isNaN(deletions)
+      ? null
+      : { additions, deletions, isBinary: false };
+  return { path, stat };
+}
+
 async function getTrackedNumstatByPath(
   cwd: string,
   refs: CheckoutDiffRefs,
@@ -712,39 +726,10 @@ async function getTrackedNumstatByPath(
   );
 
   const stats = new Map<string, FileStat>();
-  const records = result.stdout.split("\0");
-  for (let index = 0; index < records.length; index += 1) {
-    const parts = records[index].split("\t");
-    if (parts.length < 3) {
-      continue;
-    }
-
-    const additionsField = parts[0] ?? "";
-    const deletionsField = parts[1] ?? "";
-    let path = parts.slice(2).join("\t");
-    if (!path) {
-      // A rename has an empty path here, followed by separate old/new NUL fields.
-      path = records[index + 2];
-      index += 2;
-    }
-
-    if (!path) {
-      continue;
-    }
-
-    if (additionsField === "-" || deletionsField === "-") {
-      stats.set(path, { additions: 0, deletions: 0, isBinary: true });
-      continue;
-    }
-
-    const additions = Number.parseInt(additionsField, 10);
-    const deletions = Number.parseInt(deletionsField, 10);
-    if (Number.isNaN(additions) || Number.isNaN(deletions)) {
-      stats.set(path, null);
-      continue;
-    }
-
-    stats.set(path, { additions, deletions, isBinary: false });
+  const fields = result.stdout.split("\0").values();
+  for (const field of fields) {
+    const entry = readNumstatEntry(field, fields);
+    if (entry) stats.set(entry.path, entry.stat);
   }
 
   return stats;
@@ -844,8 +829,14 @@ async function getTrackedDiffTexts(input: {
   // Bound oversized output without letting one large file hide its neighbors.
   const middle = Math.ceil(input.paths.length / 2);
   return [
-    ...(await getTrackedDiffTexts({ ...input, paths: input.paths.slice(0, middle) })),
-    ...(await getTrackedDiffTexts({ ...input, paths: input.paths.slice(middle) })),
+    ...(await getTrackedDiffTexts({
+      ...input,
+      paths: input.paths.slice(0, middle),
+    })),
+    ...(await getTrackedDiffTexts({
+      ...input,
+      paths: input.paths.slice(middle),
+    })),
   ];
 }
 
@@ -908,6 +899,9 @@ export interface CheckoutStatusGitNonPaseo {
   baseRef: string | null;
   baseRefExact?: string | null;
   comparisonBaseRef?: string | null;
+  // What a worktree created from this repository starts from when no base is named.
+  defaultBaseRef: string | null;
+  baseRefBranch: CheckoutBaseBranch | null;
   aheadBehind: AheadBehind | null;
   // Remote-tracking ref for currentBranch, e.g. "refs/remotes/origin/main". Null when the
   // branch has no upstream or git could not resolve it. aheadOfOrigin/behindOfOrigin are
@@ -938,6 +932,8 @@ export interface CheckoutStatusGitPaseo {
   baseRef: string;
   baseRefExact?: string | null;
   comparisonBaseRef?: string | null;
+  defaultBaseRef: string | null;
+  baseRefBranch: CheckoutBaseBranch | null;
   aheadBehind: AheadBehind | null;
   upstreamRef: string | null;
   aheadOfOrigin: number | null;
@@ -1003,6 +999,8 @@ export type CheckoutSnapshotFacts =
       paseoWorktree: PaseoWorktreeForCwd;
       storedBaseRef: string | null;
       resolvedBaseRef: string | null;
+      defaultBaseRef: string | null;
+      baseRefBranch: CheckoutBaseBranch | null;
       mainRepoRoot: string | null;
       comparisonBaseRef: string | null;
       branchRemoteName: string | null;
@@ -1383,26 +1381,15 @@ export async function setCheckoutBaseBranch(input: {
   context?: CheckoutContext;
 }): Promise<string> {
   await requireGitRepo(input.cwd);
-  const ownership = await getPaseoWorktreeForCwd(input.cwd, { context: input.context });
+  const ownership = await getPaseoWorktreeForCwd(input.cwd, {
+    context: input.context,
+  });
   if (!ownership.isPaseoOwnedWorktree) throw new Error("Workspace is not a Paseo worktree");
-  const requested = input.baseRef.trim();
-  const qualified = requested.startsWith("refs/");
-  const candidates = qualified
-    ? [requested]
-    : [`refs/heads/${requested}`, `refs/remotes/${requested}`, `refs/remotes/origin/${requested}`];
-  for (const candidate of candidates) {
-    if (!isQualifiedBranchRef(candidate) || candidate.endsWith("/HEAD")) continue;
-    const valid = await runGitCommand(["check-ref-format", candidate], {
-      cwd: input.cwd,
-      acceptExitCodes: [0, 1],
-    });
-    if (valid.exitCode !== 0 || !(await doesGitRefExist(input.cwd, candidate))) continue;
-    const worktreeRoot = await getWorktreeRoot(input.cwd);
-    if (!worktreeRoot) throw new NotGitRepoError(input.cwd);
-    await setPaseoWorktreeBaseRef({ worktreeRoot, baseRef: candidate });
-    return candidate;
-  }
-  throw new Error(`Base branch not found: ${requested}`);
+  const candidate = await resolveBaseRefInput(input.cwd, input.baseRef);
+  const worktreeRoot = await getWorktreeRoot(input.cwd);
+  if (!worktreeRoot) throw new NotGitRepoError(input.cwd);
+  await setPaseoWorktreeBaseRef({ worktreeRoot, baseRef: candidate });
+  return candidate;
 }
 
 async function getResolvedBaseRefForCwd(
@@ -1418,7 +1405,10 @@ async function getResolvedBaseRefForCwd(
 
 interface BaseRefResolution {
   storedBaseRef: string | null;
+  /** The base's name: the stored base, or the default branch's name when none is stored. */
   resolvedBaseRef: string | null;
+  /** The exact ref the default branch name stands for, when no base is stored. */
+  defaultBaseRef: string | null;
 }
 
 async function resolveBaseRefForCwd(
@@ -1429,13 +1419,34 @@ async function resolveBaseRefForCwd(
     return {
       storedBaseRef: context.facts.storedBaseRef,
       resolvedBaseRef: context.facts.resolvedBaseRef,
+      defaultBaseRef: context.facts.defaultBaseRef,
     };
   }
   const storedBaseRef = await getStoredBaseRefForCwd(cwd, context);
-  return {
-    storedBaseRef,
-    resolvedBaseRef: storedBaseRef ?? (await resolveBaseRef(cwd, context)),
-  };
+  if (storedBaseRef) {
+    return {
+      storedBaseRef,
+      resolvedBaseRef: storedBaseRef,
+      defaultBaseRef: null,
+    };
+  }
+  const { defaultBaseRef, baseRef } = await resolveCheckoutBase(
+    cwd,
+    { storedBaseRef: null, currentBranch: null },
+    getRunGitCommand(context),
+  );
+  return { storedBaseRef: null, resolvedBaseRef: baseRef, defaultBaseRef };
+}
+
+// With no stored base, the base is the default ref the checkout selected, and callers echo it by
+// its display name. Resolving that name again can pick another remote, so comparisons and
+// updates use the selected ref. Merging into the base and opening a PR target the branch name.
+function exactComparisonBaseRef(resolution: BaseRefResolution, baseRef: string): string {
+  return resolution.storedBaseRef === null &&
+    resolution.defaultBaseRef !== null &&
+    baseRef === resolution.resolvedBaseRef
+    ? resolution.defaultBaseRef
+    : baseRef;
 }
 
 // The worktree stores the exact ref it was cut from ("refs/remotes/upstream/main") while
@@ -1467,6 +1478,13 @@ function resolveOperationBaseRef(input: {
     });
   }
   return input.storedBaseRef ?? input.requestedBaseRef ?? input.resolvedBaseRef;
+}
+
+// Updating from origin's default keeps merging whichever of local and origin's branch is further
+// ahead. A default on another remote is the branch the comparison measures, so it merges that.
+function updateBaseRef(resolution: BaseRefResolution, baseRef: string): string {
+  const exact = exactComparisonBaseRef(resolution, baseRef);
+  return exact === `refs/remotes/origin/${branchNameFromRef(exact)}` ? baseRef : exact;
 }
 
 // Untracked files count whatever `status.showUntrackedFiles` says: archive warns from this before
@@ -1705,72 +1723,6 @@ async function abortGitPullConflictState(cwd: string): Promise<void> {
   }
 }
 
-export async function resolveRepositoryDefaultBranch(
-  repoRoot: string,
-  context?: CheckoutContext,
-): Promise<string | null> {
-  try {
-    const { stdout } = await getRunGitCommand(context)(
-      ["symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"],
-      {
-        cwd: repoRoot,
-        envOverlay: READ_ONLY_GIT_ENV,
-      },
-    );
-    const ref = stdout.trim();
-    if (ref) {
-      // Prefer a local branch name (e.g. "main") over the remote-tracking ref (e.g. "origin/main")
-      // so that status/diff/merge all operate against the same base ref.
-      const remoteShort = ref.replace(/^refs\/remotes\//, "");
-      const localName = remoteShort.startsWith("origin/")
-        ? remoteShort.slice("origin/".length)
-        : remoteShort;
-      try {
-        await getRunGitCommand(context)(
-          ["show-ref", "--verify", "--quiet", `refs/heads/${localName}`],
-          {
-            cwd: repoRoot,
-            envOverlay: READ_ONLY_GIT_ENV,
-          },
-        );
-        return localName;
-      } catch {
-        await getRunGitCommand(context)(["show-ref", "--verify", "--quiet", ref], {
-          cwd: repoRoot,
-          envOverlay: READ_ONLY_GIT_ENV,
-        });
-        return remoteShort;
-      }
-    }
-  } catch {
-    // A stale origin/HEAD must fall through to the available local branches.
-  }
-
-  const { stdout } = await getRunGitCommand(context)(
-    ["branch", "--list", "--format=%(refname:short)", "main", "master"],
-    { cwd: repoRoot, envOverlay: READ_ONLY_GIT_ENV },
-  );
-  const branches = new Set(
-    stdout
-      .split("\n")
-      .map((line) => line.trim())
-      .filter((line) => line.length > 0),
-  );
-
-  if (branches.has("main")) {
-    return "main";
-  }
-  if (branches.has("master")) {
-    return "master";
-  }
-
-  return null;
-}
-
-async function resolveBaseRef(repoRoot: string, context?: CheckoutContext): Promise<string | null> {
-  return resolveRepositoryDefaultBranch(repoRoot, context);
-}
-
 interface ComparisonBaseRefName {
   localName: string;
   originRef: string;
@@ -1781,13 +1733,19 @@ function normalizeComparisonBaseRefName(input: string): ComparisonBaseRefName {
   return { localName, originRef: `origin/${localName}` };
 }
 
-function resolveMergeTargetBranch(baseRef: string): string {
-  const remotePrefix = "refs/remotes/";
-  const originPrefix = `${remotePrefix}origin/`;
-  if (baseRef.startsWith(remotePrefix) && !baseRef.startsWith(originPrefix)) {
+// Tags and commits stand for no branch. Legacy metadata and callers name a branch bare.
+async function resolveBaseBranch(cwd: string, baseRef: string): Promise<BaseBranch | null> {
+  if (isExactCommitBaseRef(baseRef)) return null;
+  if (isQualifiedBranchRef(baseRef)) return resolveBaseRefBranch(cwd, baseRef);
+  return { remote: null, branch: branchNameFromRef(baseRef) };
+}
+
+async function resolveMergeTargetBranch(cwd: string, baseRef: string): Promise<string> {
+  const target = await resolveBaseBranch(cwd, baseRef);
+  if (!target || (target.remote !== null && target.remote !== "origin")) {
     throw new Error(`No local merge target is recorded for base ref ${baseRef}`);
   }
-  return branchNameFromRef(baseRef);
+  return target.branch;
 }
 
 async function doesGitRefExist(
@@ -1806,6 +1764,10 @@ async function doesGitRefExist(
 
 function isQualifiedBranchRef(ref: string): boolean {
   return ref.startsWith("refs/heads/") || ref.startsWith("refs/remotes/");
+}
+
+function isExactCommitBaseRef(ref: string): boolean {
+  return ref.startsWith("refs/tags/") || /^[0-9a-f]{40,64}$/i.test(ref);
 }
 
 async function resolveCommitComparisonRef(
@@ -1831,6 +1793,7 @@ async function resolveBestComparisonBaseRef(
   baseRef: string,
   context?: CheckoutContext,
 ): Promise<string> {
+  if (isExactCommitBaseRef(baseRef)) return resolveCommitComparisonRef(cwd, baseRef, context);
   // A fully qualified branch ref names the exact commit stream to compare against. Bare names
   // keep going through the local-vs-origin heuristic below for legacy worktree metadata.
   if (isQualifiedBranchRef(baseRef)) {
@@ -1840,11 +1803,14 @@ async function resolveBestComparisonBaseRef(
     throw new Error(`Base ref not found: ${baseRef}`);
   }
   const normalized = normalizeComparisonBaseRefName(baseRef);
-  const [hasLocal, hasOrigin] = await Promise.all([
+  const [tracked, hasLocal, hasOrigin] = await Promise.all([
+    resolveBareBaseTrackedRef(cwd, baseRef, context),
     doesGitRefExist(cwd, `refs/heads/${normalized.localName}`, context),
     doesGitRefExist(cwd, `refs/remotes/origin/${normalized.localName}`, context),
   ]);
-
+  if (tracked) {
+    return tracked;
+  }
   if (hasOrigin) {
     return normalized.originRef;
   }
@@ -1852,7 +1818,35 @@ async function resolveBestComparisonBaseRef(
     return normalized.localName;
   }
 
-  return resolveCommitComparisonRef(cwd, baseRef, context);
+  return resolveUnmatchedBareBaseRef(cwd, baseRef, context);
+}
+
+// A bare name stands for the remote branch its local branch tracks, as it does when a worktree
+// is created, so a fork's `main` tracking `upstream/main` compares against and updates from
+// upstream rather than origin. A short `origin/main` names its remote and keeps it.
+async function resolveBareBaseTrackedRef(
+  cwd: string,
+  baseRef: string,
+  context?: CheckoutContext,
+): Promise<string | null> {
+  const branch = branchNameFromRef(baseRef);
+  if (branch !== baseRef.trim()) return null;
+  const tracked = await resolveTrackedBaseRef(cwd, branch, getRunGitCommand(context));
+  return tracked && (await doesGitRefExist(cwd, tracked, context)) ? tracked : null;
+}
+
+// A bare name with no local or origin branch resolves the way a new worktree base does, so a
+// checkout whose only remote is not origin compares against that remote's branch.
+async function resolveUnmatchedBareBaseRef(
+  cwd: string,
+  baseRef: string,
+  context?: CheckoutContext,
+): Promise<string> {
+  return resolveCommitComparisonRef(
+    cwd,
+    await resolveBaseRefInput(cwd, baseRef, getRunGitCommand(context)),
+    context,
+  );
 }
 
 async function resolveQualifiedComparisonBaseRef(
@@ -1866,6 +1860,7 @@ async function resolveQualifiedComparisonBaseRef(
 }
 
 async function resolveMostAheadBaseRef(cwd: string, baseRef: string): Promise<string> {
+  if (isExactCommitBaseRef(baseRef)) return resolveCommitComparisonRef(cwd, baseRef);
   if (isQualifiedBranchRef(baseRef)) {
     if (await doesGitRefExist(cwd, baseRef)) {
       return baseRef;
@@ -1873,10 +1868,15 @@ async function resolveMostAheadBaseRef(cwd: string, baseRef: string): Promise<st
     throw new Error(`Base ref not found: ${baseRef}`);
   }
   const normalizedBaseRef = branchNameFromRef(baseRef);
-  const [hasLocal, hasOrigin] = await Promise.all([
+  const [tracked, hasLocal, hasOrigin] = await Promise.all([
+    resolveBareBaseTrackedRef(cwd, baseRef),
     doesGitRefExist(cwd, `refs/heads/${normalizedBaseRef}`),
     doesGitRefExist(cwd, `refs/remotes/origin/${normalizedBaseRef}`),
   ]);
+  // Origin keeps the local-vs-origin choice below; another remote is the base the user tracks.
+  if (tracked && tracked !== `refs/remotes/origin/${normalizedBaseRef}`) {
+    return tracked;
+  }
 
   if (hasLocal && !hasOrigin) {
     return normalizedBaseRef;
@@ -1885,7 +1885,7 @@ async function resolveMostAheadBaseRef(cwd: string, baseRef: string): Promise<st
     return `origin/${normalizedBaseRef}`;
   }
   if (!hasLocal && !hasOrigin) {
-    return resolveCommitComparisonRef(cwd, baseRef);
+    return resolveUnmatchedBareBaseRef(cwd, baseRef);
   }
 
   const { stdout } = await runGitCommand(
@@ -2064,7 +2064,11 @@ function resolveUpstreamStatus(
   }
   const ahead = Number.parseInt(tracking.track.match(/ahead (\d+)/)?.[1] ?? "0", 10);
   const behind = Number.parseInt(tracking.track.match(/behind (\d+)/)?.[1] ?? "0", 10);
-  return { state: "tracked", ref: tracking.ref, aheadBehind: { ahead, behind } };
+  return {
+    state: "tracked",
+    ref: tracking.ref,
+    aheadBehind: { ahead, behind },
+  };
 }
 
 // The remote git pushes a branch to: branch.<name>.pushRemote, then remote.pushDefault, then the
@@ -2211,20 +2215,6 @@ function buildPullRequestLookupTargetFromPushConfig(
   };
 }
 
-function buildPullRequestLookupTargetFromMetadata(
-  metadata: PaseoWorktreeMetadata | null,
-  currentBranch: string,
-): PullRequestStatusLookupTarget | null {
-  const target = getPaseoWorktreeChangeRequestHintForBranch(metadata, currentBranch);
-  if (!target) {
-    return null;
-  }
-  return {
-    headRef: target.headRef,
-    ...(target.headRepositoryOwner ? { headRepositoryOwner: target.headRepositoryOwner } : {}),
-  };
-}
-
 function buildInitialPullRequestLookupTarget(input: {
   currentBranch: string | null;
   branchRemoteName: string | null;
@@ -2304,12 +2294,9 @@ async function resolveFactsPullRequestLookupTarget(input: {
   context?: CheckoutContext;
 }): Promise<PullRequestStatusLookupTarget | null> {
   const { cwd, inspected, metadata, context } = input;
-  const metadataTarget = inspected.currentBranch
-    ? buildPullRequestLookupTargetFromMetadata(metadata, inspected.currentBranch)
+  const hint = inspected.currentBranch
+    ? getPaseoWorktreeChangeRequestHintForBranch(metadata, inspected.currentBranch)
     : null;
-  if (metadataTarget) {
-    return metadataTarget;
-  }
 
   let target = buildInitialPullRequestLookupTarget({
     currentBranch: inspected.currentBranch,
@@ -2319,6 +2306,19 @@ async function resolveFactsPullRequestLookupTarget(input: {
     originRemoteUrl: inspected.remoteUrl,
     resolvedBaseRef: input.resolvedBaseRef,
   });
+  if (hint) {
+    // A branch-only hint can predate the first push. Use the configured upstream owner
+    // only when it describes this head and the hint does not identify a particular PR.
+    const owner =
+      hint.headRepositoryOwner ??
+      (hint.changeRequestNumber === undefined && target?.headRef === hint.headRef
+        ? target.headRepositoryOwner
+        : undefined);
+    return {
+      headRef: hint.headRef,
+      ...(owner ? { headRepositoryOwner: owner } : {}),
+    };
+  }
   if (
     inspected.currentBranch &&
     target?.headRef === inspected.currentBranch &&
@@ -2343,14 +2343,19 @@ export async function getCheckoutSnapshotFacts(
   if (context?.facts) {
     return context.facts;
   }
-  return collectCheckoutSnapshotFacts(cwd, { ...context, gitConfigReads: new Map() });
+  return collectCheckoutSnapshotFacts(cwd, {
+    ...context,
+    gitConfigReads: new Map(),
+  });
 }
 
 async function collectCheckoutSnapshotFacts(
   cwd: string,
   context: CheckoutContext,
 ): Promise<CheckoutSnapshotFacts> {
-  const inspected = await inspectCheckoutContext(cwd, context, { includeAbsoluteGitDir: true });
+  const inspected = await inspectCheckoutContext(cwd, context, {
+    includeAbsoluteGitDir: true,
+  });
   if (!inspected) {
     return { isGit: false };
   }
@@ -2359,23 +2364,27 @@ async function collectCheckoutSnapshotFacts(
     ? await readPaseoWorktreeMetadata(inspected.paseoWorktree.worktreeRoot)
     : null;
   const storedBaseRef = storedBaseRefFromMetadata(paseoWorktreeMetadata);
-  const resolvedBaseRef = storedBaseRef ?? (await resolveBaseRef(cwd, context));
+  const {
+    defaultBaseRef,
+    baseRef: resolvedBaseRef,
+    baseRefBranch,
+  } = await resolveCheckoutBase(
+    cwd,
+    { storedBaseRef, currentBranch: inspected.currentBranch },
+    getRunGitCommand(context),
+  );
   const mainRepoRoot = await getMainRepoRootFromCommonDir(
     cwd,
     inspected.gitCommonDir,
     context,
   ).catch(() => null);
-  let comparisonBaseRef: string | null = null;
-  if (
-    resolvedBaseRef &&
-    inspected.currentBranch &&
-    (isQualifiedBranchRef(resolvedBaseRef) ||
-      branchNameFromRef(resolvedBaseRef) !== inspected.currentBranch)
-  ) {
-    comparisonBaseRef = await resolveBestComparisonBaseRef(cwd, resolvedBaseRef, context).catch(
-      () => null,
-    );
-  }
+  const comparisonBaseRef = resolvedBaseRef
+    ? await resolveBestComparisonBaseRef(
+        cwd,
+        exactComparisonBaseRef({ storedBaseRef, resolvedBaseRef, defaultBaseRef }, resolvedBaseRef),
+        context,
+      ).catch(() => null)
+    : null;
 
   let branchRemoteName: string | null = null;
   let branchMergeRef: string | null = null;
@@ -2433,6 +2442,8 @@ async function collectCheckoutSnapshotFacts(
     paseoWorktree: inspected.paseoWorktree,
     storedBaseRef,
     resolvedBaseRef,
+    defaultBaseRef,
+    baseRefBranch,
     mainRepoRoot,
     comparisonBaseRef,
     branchRemoteName,
@@ -2605,7 +2616,9 @@ export async function getCheckoutIdentity(
   cwd: string,
   context?: CheckoutContext,
 ): Promise<CheckoutIdentity> {
-  const inspected = await inspectCheckoutContext(cwd, context, { includeAbsoluteGitDir: false });
+  const inspected = await inspectCheckoutContext(cwd, context, {
+    includeAbsoluteGitDir: false,
+  });
   if (!inspected) {
     return { isGit: false };
   }
@@ -2620,7 +2633,7 @@ export async function getCheckoutIdentity(
     paseoWorktree.isPaseoOwnedWorktree &&
     Boolean(
       storedBaseRefFromMetadata(await readPaseoWorktreeMetadata(worktreeRoot)) ??
-      (await resolveBaseRef(cwd, context)),
+      (await resolveRepositoryDefaultBranch(cwd, getRunGitCommand(context))),
     );
   const isLinkedCheckout = mainRepoRoot !== null && !areEquivalentPaths(mainRepoRoot, worktreeRoot);
   let reportedMainRepoRoot: string | null = null;
@@ -2691,6 +2704,8 @@ export async function getCheckoutStatus(
       baseRef: displayBaseRef ?? baseRef,
       baseRefExact: baseRef,
       comparisonBaseRef,
+      defaultBaseRef: facts.defaultBaseRef,
+      baseRefBranch: facts.baseRefBranch,
       aheadBehind,
       ...upstream,
       ...remotes,
@@ -2709,6 +2724,8 @@ export async function getCheckoutStatus(
     baseRef: displayBaseRef,
     baseRefExact: baseRef,
     comparisonBaseRef,
+    defaultBaseRef: facts.defaultBaseRef,
+    baseRefBranch: facts.baseRefBranch,
     aheadBehind,
     ...upstream,
     ...remotes,
@@ -2764,105 +2781,49 @@ function mapNameStatusLetter(letter: string): CheckoutCommitFileStatus | undefin
   }
 }
 
-// A `--raw` line: `:<srcmode> <dstmode> <srcsha> <dstsha> <STATUS>\t<path>`
-// (rename/copy add a second path: `R100\t<old>\t<new>`). The status token is the
-// last space-separated field before the first tab. Keyed on the destination path.
-function parseRawStatusLine(line: string, statuses: Map<string, CheckoutCommitFileStatus>): void {
-  const tabParts = line.split("\t");
-  const meta = tabParts[0] ?? "";
-  const statusToken = meta.slice(meta.lastIndexOf(" ") + 1);
-  const letter = statusToken.charAt(0);
-  const status = mapNameStatusLetter(letter);
-  if (!status) {
-    return;
-  }
-  const path =
-    letter === "R" || letter === "C" ? (tabParts[tabParts.length - 1] ?? "") : (tabParts[1] ?? "");
-  if (!path) {
-    return;
-  }
-  statuses.set(unquoteGitPath(path), status);
-}
-
-// A `--numstat` line: `<adds>\t<dels>\t<path>` (renames use `old => new`, binary
-// files report `-` for both counts). Keyed on the (normalized) destination path.
-function parseNumstatLine(
-  line: string,
-  stats: Map<string, { additions: number; deletions: number }>,
-): void {
-  const parts = line.split("\t");
-  if (parts.length < 3) {
-    return;
-  }
-  const additionsField = parts[0] ?? "";
-  const deletionsField = parts[1] ?? "";
-  const path = normalizeNumstatPath(parts.slice(2).join("\t"));
-  if (!path) {
-    return;
-  }
-  if (additionsField === "-" || deletionsField === "-") {
-    stats.set(path, { additions: 0, deletions: 0 });
-    return;
-  }
-  const additions = Number.parseInt(additionsField, 10);
-  const deletions = Number.parseInt(deletionsField, 10);
-  if (Number.isNaN(additions) || Number.isNaN(deletions)) {
-    return;
-  }
-  stats.set(path, { additions, deletions });
-}
-
-// Parses the single combined `git log ... --raw --numstat -M` stream. Each record
-// (split on the record separator) starts with the NUL-field-separated header line,
-// then a blank line, then the interleaved `--raw` (status) and `--numstat` (counts)
-// blocks. We merge both by destination path so each file carries counts + status.
+// Git writes the commit header, raw status records, then numstat records.
+// Consume path fields with their record so their contents cannot be mistaken
+// for a new commit header or Git's human-readable rename notation.
 function parseCheckoutCommitRecords(stdout: string): ParsedCheckoutCommit[] {
-  const records = stdout.split(COMMIT_RECORD_SEPARATOR).filter((record) => record.length > 0);
+  const fields = stdout.split(COMMIT_FIELD_SEPARATOR).values();
   const commits: ParsedCheckoutCommit[] = [];
-  for (const record of records) {
-    const lines = record.split("\n");
-    const fields = (lines[0] ?? "").split(COMMIT_FIELD_SEPARATOR);
-    if (fields.length < 5) {
+  const statuses = new Map<string, CheckoutCommitFileStatus>();
+  let commit: ParsedCheckoutCommit | undefined;
+  for (const field of fields) {
+    if (field.startsWith(COMMIT_RECORD_SEPARATOR)) {
+      commit = {
+        sha: field.slice(1),
+        shortSha: fields.next().value ?? "",
+        authorName: fields.next().value ?? "",
+        authorDate: fields.next().value ?? "",
+        subject: fields.next().value ?? "",
+        files: [],
+      };
+      commits.push(commit);
+      statuses.clear();
       continue;
     }
-    const sha = (fields[0] ?? "").trim();
-    if (!sha) {
+    if (!commit || !field) continue;
+    // Git separates the header from the first raw record with a newline.
+    if (field.startsWith(":") || field.startsWith("\n:")) {
+      const letter = field[field.lastIndexOf(" ") + 1];
+      if (letter === "R" || letter === "C") fields.next();
+      const path = fields.next().value;
+      const status = mapNameStatusLetter(letter);
+      if (path && status) statuses.set(path, status);
       continue;
     }
-
-    const stats = new Map<string, { additions: number; deletions: number }>();
-    const statuses = new Map<string, CheckoutCommitFileStatus>();
-    for (let index = 1; index < lines.length; index += 1) {
-      const line = lines[index] ?? "";
-      if (!line) {
-        continue;
-      }
-      if (line.startsWith(":")) {
-        parseRawStatusLine(line, statuses);
-      } else {
-        parseNumstatLine(line, stats);
-      }
-    }
-
-    const files: CheckoutCommitFile[] = [];
-    for (const [path, stat] of stats) {
+    const entry = readNumstatEntry(field, fields);
+    if (entry?.stat) {
+      const { path, stat } = entry;
       const status = statuses.get(path);
-      files.push({
+      commit.files.push({
         path,
         additions: stat.additions,
         deletions: stat.deletions,
         ...(status ? { status } : {}),
       });
     }
-
-    commits.push({
-      sha,
-      shortSha: (fields[1] ?? "").trim(),
-      authorName: fields[2] ?? "",
-      authorDate: (fields[3] ?? "").trim(),
-      subject: fields[4] ?? "",
-      files,
-    });
   }
   return commits;
 }
@@ -2891,6 +2852,9 @@ async function getCheckoutCommitRecords({
     "log",
     revision,
     "--diff-merges=first-parent",
+    // Signature diagnostics would prefix the NUL-delimited commit header.
+    "--no-show-signature",
+    "-z",
     `--format=${COMMIT_LOG_FORMAT}`,
     "--raw",
     "--numstat",
@@ -2900,7 +2864,10 @@ async function getCheckoutCommitRecords({
     args.splice(2, 0, `--max-count=${maxCount}`);
   }
 
-  const result = await runGitCommand(args, { cwd, envOverlay: READ_ONLY_GIT_ENV });
+  const result = await runGitCommand(args, {
+    cwd,
+    envOverlay: READ_ONLY_GIT_ENV,
+  });
   if (result.truncated) {
     throw new Error("Commit history exceeded the git output limit");
   }
@@ -2960,7 +2927,7 @@ export async function listCheckoutCommits({
     // Saved worktree metadata can outlive a renamed or deleted base branch.
     comparisonBaseRef = await tryResolveCheckoutCommitsBaseRef(
       cwd,
-      await resolveBaseRef(cwd),
+      await resolveRepositoryDefaultBranch(cwd, getRunGitCommand(context)),
       currentBranch,
     );
   }
@@ -3264,7 +3231,10 @@ async function getCheckoutShortstatUncached(
     const tracked = parseCheckoutShortstat(stdout);
 
     if (tracked) {
-      return { additions: tracked.additions + untrackedAdditions, deletions: tracked.deletions };
+      return {
+        additions: tracked.additions + untrackedAdditions,
+        deletions: tracked.deletions,
+      };
     }
     if (untrackedAdditions > 0) {
       return { additions: untrackedAdditions, deletions: 0 };
@@ -3297,6 +3267,15 @@ async function resolveShortstatComparisonRef(input: {
     }
   }
 
+  // On the base branch, count against the remote branch Changes compares with.
+  const selected = facts?.isGit ? facts.comparisonBaseRef : null;
+  if (
+    selected &&
+    branchNameFromRef(selected) === currentBranch &&
+    (selected.startsWith("refs/remotes/") || selected.startsWith("origin/"))
+  ) {
+    return selected;
+  }
   const hasOrigin = await doesGitRefExist(cwd, `refs/remotes/origin/${currentBranch}`, context);
   return hasOrigin ? `origin/${currentBranch}` : null;
 }
@@ -3437,8 +3416,10 @@ export async function getCheckoutRefDerivedState(
   if (upstreamMoved && currentBranch && upstreamRef) {
     const normalizedUpstream = normalizeRemoteTrackingRef(upstreamRef);
     const normalizedComparison = comparisonRef ? normalizeRemoteTrackingRef(comparisonRef) : null;
+    // The base count is null on the base branch itself, so it can only stand in for the
+    // upstream count when the refresh produced one.
     const upstreamAheadBehind =
-      baseMoved && normalizedComparison === normalizedUpstream
+      baseMoved && aheadBehind && normalizedComparison === normalizedUpstream
         ? aheadBehind
         : await getAheadBehindForComparisonRef(cwd, upstreamRef, currentBranch, context);
     upstreamStatus = upstreamAheadBehind
@@ -3712,7 +3693,9 @@ async function processUntrackedChange(input: ProcessUntrackedChangeInput): Promi
   }
 
   appendDiff(text);
-  const parsed = await parseAndHighlightDiff(text, cwd, { signal: input.signal });
+  const parsed = await parseAndHighlightDiff(text, cwd, {
+    signal: input.signal,
+  });
   const parsedFile =
     parsed[0] ??
     ({
@@ -3855,22 +3838,24 @@ export async function resolveCheckoutDiffBase(
   context?: CheckoutContext,
 ): Promise<string | null> {
   if (compare.mode === "uncommitted") return "HEAD";
-  const { storedBaseRef, resolvedBaseRef } = await resolveBaseRefForCwd(cwd, context);
+  const resolution = await resolveBaseRefForCwd(cwd, context);
   const baseRef = resolveOperationBaseRef({
-    storedBaseRef,
-    resolvedBaseRef,
+    storedBaseRef: resolution.storedBaseRef,
+    resolvedBaseRef: resolution.resolvedBaseRef,
     requestedBaseRef: compare.baseRef,
   });
   if (!baseRef) {
     return null;
   }
-  return resolveBestComparisonBaseRef(cwd, baseRef);
+  return resolveBestComparisonBaseRef(cwd, exactComparisonBaseRef(resolution, baseRef));
 }
 
 async function getCheckoutIndexStateByPath(
   cwd: string,
 ): Promise<Map<string, { hasStagedChanges: boolean; hasUnstagedChanges: boolean }>> {
-  const { stdout } = await runGitCommand(["status", "--porcelain=v1", "-z"], { cwd });
+  const { stdout } = await runGitCommand(["status", "--porcelain=v1", "-z"], {
+    cwd,
+  });
   const states = new Map<string, { hasStagedChanges: boolean; hasUnstagedChanges: boolean }>();
   const tokens = stdout.split("\0");
   for (let index = 0; index < tokens.length; index++) {
@@ -3958,7 +3943,10 @@ export async function snapshotComparisonIndex(cwd: string) {
         envOverlay: { ...READ_ONLY_GIT_ENV, GIT_INDEX_FILE: indexFile },
       });
     }
-    return { indexFile, cleanup: () => rm(directory, { recursive: true, force: true }) };
+    return {
+      indexFile,
+      cleanup: () => rm(directory, { recursive: true, force: true }),
+    };
   } catch (error) {
     await rm(directory, { recursive: true, force: true });
     throw error;
@@ -4153,7 +4141,10 @@ export async function updateCheckoutIndex(
       ? ["--literal-pathspecs", "reset", "-q", "HEAD", "--", ...pathspecs]
       : ["reset", "-q", "HEAD"];
   try {
-    await runGitCommand(resetArgs, { cwd, timeout: DISCARD_CHANGES_TIMEOUT_MS });
+    await runGitCommand(resetArgs, {
+      cwd,
+      timeout: DISCARD_CHANGES_TIMEOUT_MS,
+    });
   } catch {
     // An unborn repository has no HEAD. Removing entries from the index is the
     // equivalent of unstaging while preserving every worktree file.
@@ -4256,7 +4247,9 @@ async function detectAndThrowMergeToBaseConflict(
       : String(error);
   try {
     const [unmergedOutput, lsFilesOutput, statusOutput] = await Promise.all([
-      runGitCommand(["diff", "--name-only", "--diff-filter=U"], { cwd: operationCwd }),
+      runGitCommand(["diff", "--name-only", "--diff-filter=U"], {
+        cwd: operationCwd,
+      }),
       runGitCommand(["ls-files", "-u"], { cwd: operationCwd }),
       runGitCommand(["status", "--porcelain"], { cwd: operationCwd }),
     ]);
@@ -4282,7 +4275,10 @@ async function detectAndThrowMergeToBaseConflict(
       conflicts.length > 0 || /CONFLICT|Automatic merge failed/i.test(errorDetails);
     if (conflictDetected) {
       try {
-        await runGitCommand(["merge", "--abort"], { cwd: operationCwd, timeout: 120_000 });
+        await runGitCommand(["merge", "--abort"], {
+          cwd: operationCwd,
+          timeout: 120_000,
+        });
       } catch {
         // ignore
       }
@@ -4319,7 +4315,7 @@ export async function mergeToBase(
   if (!currentBranch) {
     throw new Error("Unable to determine current branch for merge");
   }
-  const normalizedBaseRef = resolveMergeTargetBranch(baseRef);
+  const normalizedBaseRef = await resolveMergeTargetBranch(cwd, baseRef);
   const currentWorktreeRoot = (await getWorktreeRoot(cwd, context)) ?? cwd;
   if (normalizedBaseRef === currentBranch) {
     throw new Error("Cannot merge a branch into itself");
@@ -4347,7 +4343,10 @@ export async function mergeToBase(
         timeout: 120_000,
       });
     } else {
-      await runGitCommand(["merge", currentBranch], { cwd: operationCwd, timeout: 120_000 });
+      await runGitCommand(["merge", currentBranch], {
+        cwd: operationCwd,
+        timeout: 120_000,
+      });
     }
   } catch (error) {
     await detectAndThrowMergeToBaseConflict({
@@ -4383,10 +4382,10 @@ export async function mergeFromBase(
     throw new Error("Unable to determine current branch for merge");
   }
 
-  const { storedBaseRef, resolvedBaseRef } = await resolveBaseRefForCwd(cwd, context);
+  const resolution = await resolveBaseRefForCwd(cwd, context);
   const baseRef = resolveOperationBaseRef({
-    storedBaseRef,
-    resolvedBaseRef,
+    storedBaseRef: resolution.storedBaseRef,
+    resolvedBaseRef: resolution.resolvedBaseRef,
     requestedBaseRef: options.baseRef,
   });
   if (!baseRef) {
@@ -4404,7 +4403,7 @@ export async function mergeFromBase(
     }
   }
 
-  const bestBaseRef = await resolveMostAheadBaseRef(cwd, baseRef);
+  const bestBaseRef = await resolveMostAheadBaseRef(cwd, updateBaseRef(resolution, baseRef));
   if (bestBaseRef === currentBranch) {
     return;
   }
@@ -4617,7 +4616,10 @@ async function resolvePushWithoutOrigin(
   }
   const upstream = await getCurrentBranchUpstreamPushTarget(cwd, storedBranchName, context);
   if (!upstream) {
-    return { kind: "refused", reason: `Remote '${PUBLISH_REMOTE}' is not configured.` };
+    return {
+      kind: "refused",
+      reason: `Remote '${PUBLISH_REMOTE}' is not configured.`,
+    };
   }
   const upstreamName = `${upstream.remoteName}/${upstream.headRef}`;
   if (upstream.headRef !== storedBranchName) {
@@ -4779,7 +4781,10 @@ async function updateRemoteTrackingRef(
   if (checkRef.exitCode !== 0) {
     return false;
   }
-  await runGitCommand(["update-ref", trackingRef, "HEAD"], { cwd, timeout: 120_000 });
+  await runGitCommand(["update-ref", trackingRef, "HEAD"], {
+    cwd,
+    timeout: 120_000,
+  });
   return true;
 }
 
@@ -4850,7 +4855,11 @@ function buildPullRequestStatusResult(
   status: PullRequestStatus | null,
   authState: ForgeAuthState,
 ): PullRequestStatusResult {
-  return { status, authState, githubFeaturesEnabled: authState === "authenticated" };
+  return {
+    status,
+    authState,
+    githubFeaturesEnabled: authState === "authenticated",
+  };
 }
 
 /** True for the CLI-missing / authentication errors of any supported forge. */
@@ -4897,7 +4906,10 @@ export async function createPullRequest(
   if (!base) {
     throw new Error("Unable to determine base branch for PR");
   }
-  const normalizedBase = branchNameFromRef(base);
+  const target = await resolveBaseBranch(cwd, base);
+  if (!target) {
+    throw new Error(`No target branch is recorded for base ref ${base}`);
+  }
 
   // The push deliberately happens before the adapter resolves the target
   // repository: slug resolution is adapter-internal (e.g. `gh repo view`, which
@@ -4905,14 +4917,17 @@ export async function createPullRequest(
   // the forge resolver has already matched the origin remote to a forge. If the
   // adapter still fails after the push, retrying is safe — the non-force push
   // of the head branch is idempotent.
-  await runGitCommand(["push", "-u", "origin", head], { cwd, timeout: 120_000 });
+  await runGitCommand(["push", "-u", "origin", head], {
+    cwd,
+    timeout: 120_000,
+  });
 
   const result = await forgeService.createPullRequest({
     cwd,
     title: options.title,
     body: options.body,
     head,
-    base: normalizedBase,
+    base: target.branch,
   });
   forgeService.invalidate({ cwd });
   return result;

@@ -4,13 +4,10 @@ import { matchesGlob, relative as relativePath } from "node:path";
 import test from "node:test";
 import { parse as parseYaml } from "yaml";
 
-import { PUBLISH_WORKSPACES } from "./publish-release-packages.mjs";
-
 const repoRoot = new URL("../", import.meta.url);
 const ciWorkflowPath = new URL(".github/workflows/ci.yml", repoRoot);
 const dockerWorkflowPath = new URL(".github/workflows/docker.yml", repoRoot);
 const nixWorkflowPath = new URL(".github/workflows/nix.yml", repoRoot);
-const desktopPackagesWorkflowPath = new URL(".github/workflows/desktop-packages.yml", repoRoot);
 const filtersPath = new URL(".github/ci-paths.yml", repoRoot);
 const serverTsconfigPath = new URL("packages/server/tsconfig.server.json", repoRoot);
 const desktopPackagePath = new URL("packages/desktop/package.json", repoRoot);
@@ -99,7 +96,7 @@ function assertNoHostedTests(workflow, packages, seen = new Set()) {
     assert.doesNotMatch(source, /\bnpm\s+(?:run\s+)?test(?=[:\s]|$)/);
     assert.doesNotMatch(source, /(?:^|\s)(?:[^\s]*\/)?e2e\/[^\s]+\.(?:m?js|sh)\b/);
     assert.doesNotMatch(source, /\.\/result\/bin\/paseo\s+daemon\s+run/);
-    const workspace = /--workspace(?:=|\s+)([^\s]+)/.exec(source)?.[1];
+    const workspace = /--workspace(?:=|\s+)([^\s"']+)/.exec(source)?.[1];
     const selected = workspace ? packages.get(workspace) : owner;
     assert.ok(selected, `unknown workspace in ${source}`);
     for (const match of source.matchAll(/\bnpm\s+(?:--prefix\s+\.\.\/\.\.\s+)?run\s+([\w:-]+)/g)) {
@@ -229,6 +226,13 @@ test("PR routing declares stable behavior ownership", () => {
       "packages/protocol/**",
       "packages/workflows/**",
     ],
+    nix_hash: [
+      "package-lock.json",
+      "nix/**",
+      "flake.lock",
+      "scripts/fix-lockfile.mjs",
+      "scripts/update-nix.sh",
+    ],
     browser: [
       "packages/server/src/server/agent/provider-snapshot-manager.ts",
       "packages/server/src/server/session/provider/provider-catalog-session.ts",
@@ -239,7 +243,7 @@ test("PR routing declares stable behavior ownership", () => {
       "packages/server/src/server/agent/providers/codex-app-server-agent.ts",
       "packages/server/src/server/agent/providers/claude/agent.ts",
       "packages/server/src/server/agent/plugin-provider.ts",
-      "packages/server/src/server/plugins/{index,plugin-process,plugin-process-protocol,runtime}.ts",
+      "packages/server/src/server/plugins/{index,managed-source,plugin-process,plugin-process-protocol,runtime}.ts",
       "packages/server/src/executable-resolution/**",
       "packages/plugin/src/server/provider.ts",
       "packages/app/src/!(desktop)/**",
@@ -253,7 +257,17 @@ test("PR routing declares stable behavior ownership", () => {
       "packages/react-native-enriched-markdown/**",
     ],
     relay: ["packages/relay/**"],
-    cli: ["packages/cli/**", "packages/server/**", "plugins/**"],
+    website: [
+      "packages/website/**",
+      "packages/protocol/**",
+      "public-docs/**",
+      "CHANGELOG.md",
+      "CHANGELOG.zh-CN.md",
+      "README*.md",
+      "assets/brand/**",
+      "packages/app/assets/images/editor-apps/finder.png",
+    ],
+    cli: ["packages/cli/**", "packages/server/**", "packages/plugin/**", "plugins/**"],
   });
 });
 
@@ -319,7 +333,7 @@ test("browser and desktop tests have exclusive, directory-owned suites", () => {
     "packages/server/src/server/agent/providers/codex-app-server-agent.ts",
     "packages/server/src/server/agent/providers/claude/agent.ts",
     "packages/server/src/server/agent/plugin-provider.ts",
-    "packages/server/src/server/plugins/{index,plugin-process,plugin-process-protocol,runtime}.ts",
+    "packages/server/src/server/plugins/{index,managed-source,plugin-process,plugin-process-protocol,runtime}.ts",
     "packages/server/src/executable-resolution/**",
     "packages/plugin/src/server/provider.ts",
     "packages/app/src/!(desktop)/**",

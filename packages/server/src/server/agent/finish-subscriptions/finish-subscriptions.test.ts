@@ -1,23 +1,53 @@
 import { createIdleRuntimeCleanup } from "../idle-runtime-cleanup/index.js";
 import { HostObservationError } from "../host-operations/index.js";
+import { randomUUID } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, test } from "vitest";
-import { formatAgentMessage, parseAgentMessage } from "../agent-messages/envelope.js";
+import { openDaemonDatabase } from "../../database/index.js";
+import { AgentManager } from "../agent-manager.js";
+import { sendPreparedPromptToAgent, waitForQueuedRunStart } from "../agent-prompt.js";
+import type {
+  AgentClient,
+  AgentPromptInput,
+  AgentSession,
+  AgentSessionConfig,
+  AgentStreamEvent,
+} from "../agent-sdk-types.js";
+import { AgentStorage } from "../agent-storage.js";
+import { createAgentCommand } from "../create-agent/create.js";
+import { deriveAgentStateBucket } from "@getpaseo/protocol/agent-state-bucket";
+import {
+  formatAgentMessage,
+  parseAgentMessage,
+  parseAgentMessages,
+} from "../agent-messages/envelope.js";
+import {
+  agentMessageQueueSchema,
+  createAgentMessageDelivery,
+  createMemoryAgentMessageQueueStore,
+  createSqliteAgentMessageQueueStore,
+} from "../agent-messages/index.js";
 import type { WaitForFinishResult } from "@getpaseo/client/internal/daemon-client";
-import type { AgentMessageDelivery } from "../agent-messages/index.js";
 import { buildStoredAgentPayload } from "../agent-projections.js";
 import { createTestLogger } from "../../../test-utils/test-logger.js";
 import {
+  createFinishObservation,
   createFinishSubscriptions,
   createJsonFinishSubscriptionStore,
+  type FinishMessages,
   type FinishObservation,
+  type FinishObservationReportTracker,
   type FinishSubscription,
   type FinishSubscriptions,
   type PendingWork,
 } from "./index.js";
 import type { FinishObservationResult } from "./internal/observation-buffer.js";
+
+function isFollowing(record: FinishSubscription) {
+  return Boolean(record.followingSince);
+}
 
 function deferred<T>() {
   let resolve!: (value: T) => void;
@@ -34,15 +64,24 @@ class Observation implements FinishObservation {
     childAgentId: string;
     result: ReturnType<typeof deferred<FinishObservationResult>>;
   }> = [];
+  trackers = new Map<string, FinishObservationReportTracker>();
   permission = deferred<void>();
   opening: Promise<void> = Promise.resolve();
   openedSignals: AbortSignal[] = [];
   /** Work that will start each child's next turn by itself, as the local host reports it. */
   work = new Map<string, PendingWork[]>();
-  async open(record: FinishSubscription, signal: AbortSignal) {
+  async open(
+    record: FinishSubscription,
+    signal: AbortSignal,
+    reportTracker?: FinishObservationReportTracker,
+  ) {
     this.openedSignals.push(signal);
+    if (reportTracker) this.trackers.set(record.childAgentId, reportTracker);
     await this.opening;
-    return { next: () => this.wait(record.childAgentId, signal), close: async () => {} };
+    return {
+      next: () => this.wait(record.childAgentId, signal),
+      close: async () => {},
+    };
   }
   pendingWork(record: FinishSubscription): PendingWork[] {
     return this.work.get(record.childAgentId) ?? [];
@@ -61,29 +100,49 @@ class Observation implements FinishObservation {
     return this.permission.promise;
   }
 }
-class Delivery implements AgentMessageDelivery {
+class Delivery implements FinishMessages {
   prompts: string[] = [];
+  behaviors: Array<string | undefined> = [];
   /** Prompts as the recipient's provider receives them, inside their envelope. */
   enqueued: string[] = [];
   acknowledgments: Array<ReturnType<typeof deferred<"steered">>> = [];
-  enqueue(message: Parameters<AgentMessageDelivery["enqueue"]>[0]) {
-    this.prompts.push(String(message.prompt));
+  enqueuedListeners = new Set<Parameters<FinishMessages["onEnqueued"]>[0]>();
+  async enqueue(message: Parameters<FinishMessages["enqueue"]>[0]) {
+    this.prompts.push(message.text);
+    this.behaviors.push(message.activeTurnBehavior);
     this.enqueued.push(
       formatAgentMessage({
         id: "notification",
         source: message.source ?? null,
-        text: String(message.prompt),
+        text: message.text,
       }),
     );
     const acknowledgment = deferred<"steered">();
     this.acknowledgments.push(acknowledgment);
+    for (const listener of this.enqueuedListeners)
+      listener({
+        recipientId: message.recipientId,
+        id: message.messageId ?? "notification",
+        source: message.source ?? null,
+      });
     return {
       status: "queued" as const,
       messageId: "notification",
+      activeTurnBehavior: "queue" as const,
+      guidance: "",
       dispatched: acknowledgment.promise,
     };
   }
-  async close() {}
+  dispatchOf() {
+    return undefined;
+  }
+  hasPending() {
+    return false;
+  }
+  onEnqueued(listener: Parameters<FinishMessages["onEnqueued"]>[0]) {
+    this.enqueuedListeners.add(listener);
+    return () => this.enqueuedListeners.delete(listener);
+  }
   async waitForDispatch() {}
 }
 const homes: string[] = [];
@@ -165,7 +224,8 @@ function outcome(
   };
 }
 async function until(check: () => boolean) {
-  await expect.poll(check).toBe(true);
+  // Notices follow real file writes, which can stall past the 1s poll default on Windows CI.
+  await expect.poll(check, { timeout: 10_000 }).toBe(true);
 }
 
 test("retains intent until parent dispatch acknowledgment, then restart sends nothing", async () => {
@@ -648,7 +708,10 @@ describe("a child that ends its turn with work pending", () => {
     const state = await scenario();
     await state.service.register(intent);
     await until(() => state.observation.waits.length === 1);
-    state.observation.waits[0]!.result.resolve({ ...outcome("idle"), workChanged: true });
+    state.observation.waits[0]!.result.resolve({
+      ...outcome("idle"),
+      workChanged: true,
+    });
     await until(() => state.observation.waits.length === 2);
     expect(state.delivery.prompts).toEqual([]);
     state.observation.waits[1]!.result.resolve(outcome("idle"));
@@ -677,9 +740,12 @@ describe("a child that ends its turn with work pending", () => {
     const result = outcome("running");
     result.status = "permission";
     result.final!.pendingPermissions = [
-      { id: "plan", name: "ExitPlanMode", input: {}, kind: "plan" } as NonNullable<
-        typeof result.final
-      >["pendingPermissions"][number],
+      {
+        id: "plan",
+        name: "ExitPlanMode",
+        input: {},
+        kind: "plan",
+      } as NonNullable<typeof result.final>["pendingPermissions"][number],
     ];
     state.observation.waits[1]!.result.resolve(result);
     await until(() => state.delivery.prompts.length === 1);
@@ -697,8 +763,14 @@ describe("a child that ends its turn with work pending", () => {
 
   test("a helper waiting on its own delegated agent keeps watching and settles silently", async () => {
     const state = await scenario();
-    await state.service.register({ callerAgentId: "parent", childAgentId: "helper" });
-    await state.service.register({ callerAgentId: "helper", childAgentId: "sub" });
+    await state.service.register({
+      callerAgentId: "parent",
+      childAgentId: "helper",
+    });
+    await state.service.register({
+      callerAgentId: "helper",
+      childAgentId: "sub",
+    });
     await until(() => state.observation.waits.length === 2);
 
     wait(state, "helper").result.resolve(outcome("idle", "helper", "Waiting for my helper"));
@@ -715,7 +787,10 @@ describe("a child that ends its turn with work pending", () => {
 
   test("a followed helper settles when its last delegation ends without reporting to it", async () => {
     const state = await scenario();
-    await state.service.register({ callerAgentId: "parent", childAgentId: "helper" });
+    await state.service.register({
+      callerAgentId: "parent",
+      childAgentId: "helper",
+    });
     await state.service.register({
       callerAgentId: "helper",
       childAgentId: "sub",
@@ -734,10 +809,16 @@ describe("a child that ends its turn with work pending", () => {
 
   test("reciprocal watches settle without waking either caller", async () => {
     const state = await scenario();
-    await state.service.register({ callerAgentId: "parent", childAgentId: "helper" });
+    await state.service.register({
+      callerAgentId: "parent",
+      childAgentId: "helper",
+    });
     await until(() => state.observation.waits.length === 1);
     // The helper asks its parent a question and waits for the answer.
-    await state.service.register({ callerAgentId: "helper", childAgentId: "parent" });
+    await state.service.register({
+      callerAgentId: "helper",
+      childAgentId: "parent",
+    });
     await until(() => state.observation.waits.length === 2);
 
     state.observation.work.set("parent", ["turn"]);
@@ -775,5 +856,1219 @@ describe("a child that ends its turn with work pending", () => {
     });
     state.delivery.acknowledgments[0]!.resolve("steered");
     await expect.poll(async () => (await state.store.list()).length).toBe(0);
+  });
+});
+
+test("withdrawing a queued message after a restart cancels its completion notice", async () => {
+  const first = await scenario();
+  await first.service.register({ ...intent, messageId: "queued-prompt" });
+  await first.service.close();
+
+  const second = await scenario(first.home);
+  await until(() => second.observation.waits.length === 1);
+  await second.service.withdraw("queued-prompt");
+
+  expect(await second.store.list()).toEqual([]);
+  expect(second.observation.waits[0]!.signal.aborted).toBe(true);
+  expect(second.service.hasPendingForCaller("parent")).toBe(false);
+  expect(second.delivery.prompts).toEqual([]);
+});
+
+test("daemon-level agentMessages.withdraw cancels a pending FinishSubscription via onWithdrawn", async () => {
+  const home = await mkdtemp(join(tmpdir(), "finish-withdraw-"));
+  homes.push(home);
+  const store = createJsonFinishSubscriptionStore(home);
+  const observation = new Observation();
+  const agentMessages = createAgentMessageDelivery({
+    store: createMemoryAgentMessageQueueStore(),
+    isRunning: () => true,
+    dispatch: async () => "turn_started",
+    onError: (error) => {
+      throw error;
+    },
+  });
+  const finishSubscriptions = createFinishSubscriptions({
+    store,
+    messages: () => agentMessages,
+    callerIsActive: async () => true,
+    serverId: "server-1",
+    logger: createTestLogger(),
+    retryDelayMs: 1,
+    open: (record, signal) => observation.open(record, signal),
+    pendingWork: (record) => observation.pendingWork(record),
+  });
+  services.push(finishSubscriptions);
+  const unsubscribeWithdrawn = agentMessages.onWithdrawn(({ id }) =>
+    finishSubscriptions.withdraw(id),
+  );
+
+  try {
+    await finishSubscriptions.start();
+    const messageId = "queued-child-msg";
+    await finishSubscriptions.register({ ...intent, messageId }, true);
+    await agentMessages.enqueue({
+      recipientId: intent.childAgentId,
+      messageId,
+      text: "Investigate failure",
+      source: {
+        kind: "agent-message",
+        agentId: intent.callerAgentId,
+        title: "Parent",
+      },
+      activeTurnBehavior: "queue",
+    });
+
+    expect(await store.list()).toHaveLength(1);
+    expect(finishSubscriptions.hasPendingForCaller(intent.callerAgentId)).toBe(true);
+
+    const withdrawn = await agentMessages.withdraw(intent.childAgentId, messageId);
+    expect(withdrawn.status).toBe("withdrawn");
+
+    await expect.poll(async () => (await store.list()).length).toBe(0);
+    expect(finishSubscriptions.hasPendingForCaller(intent.callerAgentId)).toBe(false);
+    expect(observation.waits).toEqual([]);
+  } finally {
+    unsubscribeWithdrawn();
+    await agentMessages.close();
+  }
+});
+
+describe("suppressing redundant finished notices after an explicit child report", () => {
+  test("a child that messages its caller and finishes cleanly ends the watch without a finished notice", async () => {
+    const state = await scenario();
+    await state.service.register(intent);
+    await until(() => state.observation.waits.length === 1);
+
+    await state.delivery.enqueue({
+      recipientId: "parent",
+      text: "Here is the full report.",
+      source: { kind: "agent-message", agentId: "child", title: "Child" },
+    });
+    expect(state.delivery.prompts).toHaveLength(1);
+
+    state.observation.waits[0]!.result.resolve(outcome("idle", "child", "Sent report to parent."));
+    await expect.poll(async () => (await state.store.list()).length).toBe(0);
+    expect(state.service.hasPendingForCaller("parent")).toBe(false);
+    expect(state.delivery.prompts).toHaveLength(1);
+  });
+
+  test("an error or close after a child message is still delivered", async () => {
+    const state = await scenario();
+    await state.service.register(intent);
+    await until(() => state.observation.waits.length === 1);
+
+    await state.delivery.enqueue({
+      recipientId: "parent",
+      text: "Partial update",
+      source: { kind: "agent-message", agentId: "child", title: "Child" },
+    });
+
+    state.observation.waits[0]!.result.resolve(outcome("error", "child", "Crashed afterwards"));
+    await until(() => state.delivery.prompts.length === 2);
+    expect(state.delivery.prompts[1]).toContain("errored");
+    state.delivery.acknowledgments[1]!.resolve("steered");
+    await expect.poll(async () => (await state.store.list()).length).toBe(0);
+  });
+
+  test("a child that reports while pending work remains ends silently if that work clears without another turn", async () => {
+    const state = await scenario();
+    await state.service.register(intent);
+    await until(() => state.observation.waits.length === 1);
+
+    await state.delivery.enqueue({
+      recipientId: "parent",
+      text: "Done (background server still running)",
+      source: { kind: "agent-message", agentId: "child", title: "Child" },
+    });
+    state.observation.work.set("child", ["background work"]);
+    state.observation.waits[0]!.result.resolve(outcome("idle", "child", "Sent report to parent."));
+    await until(() => state.observation.waits.length === 2);
+
+    state.observation.work.set("child", []);
+    state.observation.waits[1]!.result.resolve({
+      ...outcome("idle", "child", "Sent report to parent."),
+      workChanged: true,
+    });
+    await expect.poll(async () => (await state.store.list()).length).toBe(0);
+    expect(state.delivery.prompts).toHaveLength(1);
+  });
+
+  test("finish notifications default to activeTurnBehavior steer", async () => {
+    const state = await scenario();
+    await state.service.register(intent);
+    await until(() => state.observation.waits.length === 1);
+
+    state.observation.waits[0]!.result.resolve(outcome("error", "child", "Tests crashed"));
+    await until(() => state.delivery.prompts.length === 1);
+    expect(state.delivery.behaviors).toEqual(["steer"]);
+  });
+});
+
+describe("reciprocal finish subscriptions and finish-notice origin tracking", () => {
+  interface TurnRecord {
+    turnId: string;
+    prompt: string;
+    steers: string[];
+  }
+
+  class ControllableSession implements AgentSession {
+    readonly id = randomUUID();
+    readonly capabilities = {
+      supportsStreaming: true,
+      supportsSessionPersistence: true,
+      supportsDynamicModes: false,
+      supportsMcpServers: false,
+      supportsReasoningStream: false,
+      supportsToolInvocations: true,
+      supportsRewindConversation: false,
+      supportsRewindFiles: false,
+      supportsRewindBoth: false,
+    };
+    private subscribers = new Set<(event: AgentStreamEvent) => void>();
+    private turnSeq = 0;
+    private activeTurnId: string | null = null;
+    readonly turns: TurnRecord[] = [];
+    readonly steers: string[] = [];
+    pendingWakeup = false;
+    canSteer: boolean;
+    readonly provider: string;
+    readonly config: AgentSessionConfig;
+    /** Optional callback invoked when a turn starts; return reply text to auto-complete or null to hold open. */
+    onTurnStart?: (turn: TurnRecord) => string | null;
+
+    constructor(options: {
+      provider: string;
+      config: AgentSessionConfig;
+      canSteer: boolean;
+      onTurnStart?: (turn: TurnRecord) => string | null;
+    }) {
+      this.provider = options.provider;
+      this.config = options.config;
+      this.canSteer = options.canSteer;
+      this.onTurnStart = options.onTurnStart;
+      if (!this.canSteer) {
+        this.steerActiveTurn = undefined;
+      }
+    }
+
+    hasPendingWakeup(): boolean {
+      return this.pendingWakeup;
+    }
+
+    subscribe(callback: (event: AgentStreamEvent) => void): () => void {
+      this.subscribers.add(callback);
+      return () => this.subscribers.delete(callback);
+    }
+
+    push(event: AgentStreamEvent): void {
+      for (const listener of this.subscribers) listener(event);
+    }
+
+    async startTurn(prompt: AgentPromptInput): Promise<{ turnId: string }> {
+      const turnId = `turn-${++this.turnSeq}`;
+      this.activeTurnId = turnId;
+      const text = typeof prompt === "string" ? prompt : JSON.stringify(prompt);
+      const record: TurnRecord = { turnId, prompt: text, steers: [] };
+      this.turns.push(record);
+      queueMicrotask(() => {
+        this.push({ type: "turn_started", provider: this.provider, turnId });
+        const autoReply = this.onTurnStart?.(record);
+        if (autoReply !== undefined && autoReply !== null) {
+          this.completeTurn(autoReply, turnId);
+        }
+      });
+      return { turnId };
+    }
+
+    steerActiveTurn?: AgentSession["steerActiveTurn"] = async (prompt, options) => {
+      if (!this.canSteer || options.expectedTurnId !== this.activeTurnId) {
+        return { status: "unavailable" };
+      }
+      const text = typeof prompt === "string" ? prompt : JSON.stringify(prompt);
+      this.steers.push(text);
+      const current = this.turns.find((t) => t.turnId === this.activeTurnId);
+      current?.steers.push(text);
+      return { status: "accepted" };
+    };
+
+    completeTurn(reply: string, turnId = this.activeTurnId): void {
+      if (!turnId || this.activeTurnId !== turnId) return;
+      this.activeTurnId = null;
+      this.push({
+        type: "timeline",
+        provider: this.provider,
+        item: { type: "assistant_message", text: reply },
+      });
+      this.push({ type: "turn_completed", provider: this.provider, turnId });
+    }
+
+    startAutonomousTurn(reply?: string): string {
+      const turnId = `auto-${++this.turnSeq}`;
+      this.activeTurnId = turnId;
+      this.push({ type: "turn_started", provider: this.provider, turnId });
+      if (reply !== undefined) {
+        queueMicrotask(() => this.completeTurn(reply, turnId));
+      }
+      return turnId;
+    }
+
+    async *streamHistory(): AsyncGenerator<AgentStreamEvent> {}
+    async getRuntimeInfo() {
+      return {
+        provider: this.provider,
+        sessionId: this.id,
+        model: null,
+        modeId: null,
+      };
+    }
+    async getAvailableModes() {
+      return [];
+    }
+    async getCurrentMode() {
+      return null;
+    }
+    async setMode(): Promise<void> {}
+    getPendingPermissions() {
+      return [];
+    }
+    async respondToPermission(): Promise<void> {}
+    describePersistence() {
+      return { provider: this.provider, sessionId: this.id };
+    }
+    async interrupt(): Promise<void> {
+      const turnId = this.activeTurnId;
+      this.activeTurnId = null;
+      if (turnId) {
+        this.push({ type: "turn_canceled", provider: this.provider, turnId });
+      }
+    }
+    async close(): Promise<void> {}
+  }
+
+  async function openIntegratedDaemon(
+    home: string,
+    options: {
+      canSteer?: boolean;
+      manualTimers?: boolean;
+      waitForResume?: (agentId: string) => Promise<void>;
+      onTurnStart?: (
+        agentId: string,
+        turn: TurnRecord,
+        session: ControllableSession,
+      ) => string | null;
+    } = {},
+  ) {
+    const logger = createTestLogger();
+    const database = openDaemonDatabase({
+      path: join(home, "paseo.db"),
+      modules: [agentMessageQueueSchema],
+      logger,
+    });
+    const storage = new AgentStorage(join(home, "agents"), logger);
+    await storage.initialize();
+
+    const sessions = new Map<string, ControllableSession>();
+    let lastCreatedSession: ControllableSession | null = null;
+    const pendingTimers = new Set<() => void>();
+    const schedule = options.manualTimers
+      ? (_delayMs: number, callback: () => void) => {
+          pendingTimers.add(callback);
+          return () => pendingTimers.delete(callback);
+        }
+      : (_delayMs: number, callback: () => void) => {
+          const timer = setTimeout(callback, 10);
+          return () => clearTimeout(timer);
+        };
+
+    const client: AgentClient = {
+      provider: "codex",
+      capabilities: {
+        supportsStreaming: true,
+        supportsSessionPersistence: true,
+        supportsSessionListing: false,
+        supportsDynamicModes: false,
+        supportsMcpServers: false,
+        supportsReasoningStream: false,
+        supportsToolInvocations: true,
+      },
+      async isAvailable() {
+        return true;
+      },
+      async createSession(config) {
+        const session = new ControllableSession({
+          provider: "codex",
+          config,
+          canSteer: options.canSteer ?? true,
+        });
+        lastCreatedSession = session;
+        return session;
+      },
+      async resumeSession(handle, config) {
+        const session = new ControllableSession({
+          provider: "codex",
+          config: { provider: "codex", cwd: config?.cwd ?? home },
+          canSteer: options.canSteer ?? true,
+        });
+        session.onTurnStart = (turn) =>
+          options.onTurnStart?.(handle.sessionId, turn, session) ?? null;
+        return session;
+      },
+    };
+
+    const manager = new AgentManager({
+      clients: { codex: client },
+      registry: storage,
+      logger,
+    });
+
+    const delivery = createAgentMessageDelivery({
+      store: createSqliteAgentMessageQueueStore(database),
+      paseoHome: home,
+      schedule,
+      isRunning: (agentId) => manager.hasInFlightRun(agentId),
+      canSteer: (agentId) => manager.canSteer(agentId),
+      hasPendingPermission: (agentId) => manager.hasPendingPermissions(agentId),
+      subscribe: (notify) =>
+        manager.subscribe(
+          (event) => {
+            if (event.type === "agent_state") notify(event.agent.id);
+          },
+          { replayState: false },
+        ),
+      onStop: (notify) => manager.onStop(notify),
+      dispatch: async (request) => {
+        const result = await sendPreparedPromptToAgent({
+          agentManager: manager,
+          agentStorage: storage,
+          agentId: request.recipientId,
+          prompt: request.prompt,
+          activeTurnBehavior: request.activeTurnBehavior,
+          idleOnly: request.idleOnly,
+          admit: request.admit,
+          replaceRunning: request.replaceRunning,
+          clearPendingPermissions: request.clearPendingPermissions,
+          unarchive: request.unarchive,
+          runOptions: { clientMessageId: request.messageIds[0] },
+          logger,
+        });
+        if (result.disposition === "turn_started") {
+          await waitForQueuedRunStart(manager, request.recipientId, result.started);
+        }
+        return result.disposition;
+      },
+      onError: (error) => {
+        throw error;
+      },
+    });
+
+    const store = createJsonFinishSubscriptionStore(home);
+    const observation = createFinishObservation({
+      agentManager: manager,
+      agentStorage: storage,
+      waitForResume: options.waitForResume
+        ? async (agentId) => options.waitForResume!(agentId)
+        : async () => {},
+      messages: () => delivery,
+      hosts: () => {
+        throw new Error("Remote hosts not configured");
+      },
+      serverId: "origin",
+      logger,
+    });
+    const finishSubscriptions = createFinishSubscriptions({
+      store,
+      messages: () => delivery,
+      callerIsActive: async (agentId) => !(await storage.get(agentId))?.archivedAt,
+      serverId: "origin",
+      logger,
+      retryDelayMs: 1,
+      ...observation,
+    });
+    manager.setAwaitedAgents(finishSubscriptions);
+    const unsubWithdrawn = delivery.onWithdrawn(({ id }) => finishSubscriptions.withdraw(id));
+    await delivery.start(
+      options.waitForResume ? { waitForResume: options.waitForResume } : undefined,
+    );
+    await finishSubscriptions.start();
+
+    async function createAgent(title: string, workspaceId?: string) {
+      lastCreatedSession = null;
+      const created = await manager.createAgent(
+        { provider: "codex", cwd: home, title },
+        undefined,
+        {
+          workspaceId,
+        },
+      );
+      const session = lastCreatedSession!;
+      session.onTurnStart = (turn) => options.onTurnStart?.(created.id, turn, session) ?? null;
+      sessions.set(created.id, session);
+      return { id: created.id, session };
+    }
+
+    /** A caller starts a worker the way the MCP create_agent tool does. */
+    async function startWorker(callerAgentId: string, title: string, notifyOnFinish: boolean) {
+      lastCreatedSession = null;
+      const { snapshot } = await createAgentCommand(
+        {
+          finishSubscriptions,
+          agentManager: manager,
+          agentStorage: storage,
+          logger,
+          providerSnapshotManager: {
+            async resolveCreateConfig() {
+              return {};
+            },
+          },
+        },
+        {
+          kind: "mcp",
+          provider: "codex",
+          cwd: home,
+          title,
+          initialPrompt: "Work",
+          notifyOnFinish,
+          callerAgentId,
+        },
+      );
+      const session = lastCreatedSession!;
+      sessions.set(snapshot.id, session);
+      return { id: snapshot.id, session };
+    }
+
+    function stateBucket(agentId: string) {
+      return deriveAgentStateBucket({
+        status: manager.getAgent(agentId)!.lifecycle,
+        waitingOn: manager.getAgentWaitingOn(agentId),
+      });
+    }
+
+    function sendHumanPrompt(
+      recipientId: string,
+      text: string,
+      behavior: "queue" | "steer" | "interrupt" = "queue",
+    ) {
+      return delivery.enqueue({
+        recipientId,
+        text,
+        activeTurnBehavior: behavior,
+      });
+    }
+
+    async function sendAgentPrompt(
+      callerId: string,
+      childId: string,
+      text: string,
+      behavior: "steer" | "queue" = "steer",
+    ) {
+      const messageId = randomUUID();
+      const registration = await finishSubscriptions.register(
+        { callerAgentId: callerId, childAgentId: childId, messageId },
+        true,
+      );
+      return delivery.enqueue({
+        recipientId: childId,
+        messageId,
+        text,
+        source: { kind: "agent-message", agentId: callerId },
+        activeTurnBehavior: behavior,
+        onDispatch: () => registration.accept(),
+      });
+    }
+
+    async function tickTimers() {
+      const due = Array.from(pendingTimers);
+      pendingTimers.clear();
+      for (const callback of due) callback();
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+
+    function notificationsReceived(session: ControllableSession): number {
+      let count = 0;
+      for (const turn of session.turns) {
+        const parsed = parseAgentMessages(turn.prompt);
+        if (parsed) {
+          count += parsed.filter((m) => m.source?.kind === "agent-notification").length;
+        }
+      }
+      for (const steer of session.steers) {
+        const parsed = parseAgentMessages(steer);
+        if (parsed) {
+          count += parsed.filter((m) => m.source?.kind === "agent-notification").length;
+        }
+      }
+      return count;
+    }
+
+    async function close() {
+      unsubWithdrawn();
+      await finishSubscriptions.close();
+      await delivery.close();
+      for (const agent of manager.listAgents()) {
+        await manager.closeAgent(agent.id);
+      }
+      await storage.flush();
+      database.close();
+    }
+
+    return {
+      manager,
+      storage,
+      delivery,
+      store,
+      observation,
+      finishSubscriptions,
+      sessions,
+      createAgent,
+      startWorker,
+      stateBucket,
+      sendHumanPrompt,
+      sendAgentPrompt,
+      tickTimers,
+      notificationsReceived,
+      close,
+    };
+  }
+
+  test("a lead that ended its turn waits on the agents it started until each reports", async () => {
+    const home = await mkdtemp(join(tmpdir(), "finish-waiting-on-"));
+    homes.push(home);
+    const daemon = await openIntegratedDaemon(home, {
+      canSteer: false,
+      manualTimers: true,
+    });
+    try {
+      const lead = await daemon.createAgent("Lead");
+      const workers = [
+        await daemon.createAgent("Worker 1"),
+        await daemon.createAgent("Worker 2"),
+        await daemon.createAgent("Worker 3"),
+      ];
+      const announced: number[] = [];
+      daemon.manager.subscribe(
+        (event) => {
+          if (event.type === "waiting_on")
+            announced.push(daemon.manager.getAgentWaitingOn(lead.id));
+        },
+        { agentId: lead.id, replayState: false },
+      );
+
+      for (const worker of workers) {
+        await daemon.sendAgentPrompt(lead.id, worker.id, "Work", "queue");
+      }
+      await daemon.tickTimers();
+      const turnsStarted = () => workers.map((worker) => worker.session.turns.length);
+      await expect.poll(turnsStarted).toEqual([1, 1, 1]);
+      expect(daemon.manager.getAgentWaitingOn(lead.id)).toBe(3);
+      expect(announced).toEqual([1, 2, 3]);
+
+      // Fork: the worker's success ends the watch without waking the lead.
+      workers[0]!.session.completeTurn("Done 1");
+      await until(() => daemon.manager.getAgentWaitingOn(lead.id) === 2);
+      expect(daemon.notificationsReceived(lead.session)).toBe(0);
+    } finally {
+      await daemon.close();
+    }
+  });
+
+  test("a lead waits only on the workers it asked to hear from", async () => {
+    const home = await mkdtemp(join(tmpdir(), "finish-waiting-on-notify-"));
+    homes.push(home);
+    const daemon = await openIntegratedDaemon(home, {
+      canSteer: false,
+      manualTimers: true,
+    });
+    try {
+      const notified = await daemon.createAgent("Lead that asks to hear back", "ws-lead-1");
+      const silent = await daemon.createAgent("Lead that does not", "ws-lead-2");
+      for (const lead of [notified, silent]) {
+        await daemon.sendHumanPrompt(lead.id, "Delegate", "queue");
+      }
+      await until(() => notified.session.turns.length === 1 && silent.session.turns.length === 1);
+
+      const worker = await daemon.startWorker(notified.id, "Worker it awaits", true);
+      const unawaited = await daemon.startWorker(silent.id, "Worker it does not await", false);
+      await until(() => worker.session.turns.length === 1 && unawaited.session.turns.length === 1);
+
+      notified.session.completeTurn("Delegated");
+      silent.session.completeTurn("Delegated");
+      await until(
+        () =>
+          daemon.manager.getAgent(notified.id)?.lifecycle === "idle" &&
+          daemon.manager.getAgent(silent.id)?.lifecycle === "idle",
+      );
+
+      expect(daemon.manager.getAgentWaitingOn(notified.id)).toBe(1);
+      expect(daemon.stateBucket(notified.id)).toBe("waiting");
+      expect(daemon.manager.getAgentWaitingOn(silent.id)).toBe(0);
+      expect(daemon.stateBucket(silent.id)).not.toBe("waiting");
+    } finally {
+      await daemon.close();
+    }
+  });
+
+  test("reciprocal subscriptions settle cleanly when finish notices queue on non-steering providers", async () => {
+    const home = await mkdtemp(join(tmpdir(), "finish-reciprocal-queue-"));
+    homes.push(home);
+    const daemon = await openIntegratedDaemon(home, {
+      canSteer: false,
+      onTurnStart: (_agentId, turn) => {
+        // Acknowledge finish notices with plain text; real work turns are completed explicitly.
+        const parsed = parseAgentMessages(turn.prompt);
+        if (parsed?.every((m) => m.source?.kind === "agent-notification")) {
+          return "Acknowledged";
+        }
+        return null;
+      },
+    });
+
+    try {
+      const a = await daemon.createAgent("Agent A");
+      const b = await daemon.createAgent("Agent B");
+
+      // Both agents run initial turns, queue prompts to each other, and finish Turn 1 so Turn 2 (the prompted work) starts.
+      await daemon.sendHumanPrompt(a.id, "Start A work", "queue");
+      await daemon.sendHumanPrompt(b.id, "Start B work", "queue");
+      await until(() => a.session.turns.length === 1 && b.session.turns.length === 1);
+
+      await daemon.sendAgentPrompt(a.id, b.id, "Check B status", "queue");
+      await daemon.sendAgentPrompt(b.id, a.id, "Check A status", "queue");
+      b.session.completeTurn("B turn 1 done");
+      a.session.completeTurn("A turn 1 done");
+      await until(() => a.session.turns.length === 2 && b.session.turns.length === 2);
+
+      // Fork: neither successful turn queues a finish notice on the other agent.
+      b.session.completeTurn("B turn 2 done");
+      a.session.completeTurn("A turn 2 done");
+
+      // Wait for all finish subscriptions to settle.
+      await expect.poll(async () => (await daemon.store.list()).length, { timeout: 3000 }).toBe(0);
+      await until(
+        () =>
+          daemon.manager.getAgent(a.id)?.lifecycle === "idle" &&
+          daemon.manager.getAgent(b.id)?.lifecycle === "idle",
+      );
+
+      expect(daemon.notificationsReceived(a.session)).toBe(0);
+      expect(daemon.notificationsReceived(b.session)).toBe(0);
+    } finally {
+      await daemon.close();
+    }
+  });
+
+  test("reciprocal subscriptions settle cleanly with #11915 default-steer finish notices", async () => {
+    const home = await mkdtemp(join(tmpdir(), "finish-reciprocal-steer-"));
+    homes.push(home);
+    const daemon = await openIntegratedDaemon(home, {
+      canSteer: true,
+      manualTimers: true,
+    });
+
+    try {
+      const a = await daemon.createAgent("Agent A");
+      const b = await daemon.createAgent("Agent B");
+
+      await daemon.sendHumanPrompt(a.id, "Task A");
+      await daemon.sendHumanPrompt(b.id, "Task B");
+      await daemon.tickTimers();
+      await until(() => a.session.turns.length === 1 && b.session.turns.length === 1);
+
+      // Reciprocal default-steer subscriptions, followed by tool work on both sides so turn 1 is not suppressed by #11583.
+      await daemon.sendAgentPrompt(a.id, b.id, "Ask B");
+      await daemon.sendAgentPrompt(b.id, a.id, "Ask A");
+      await daemon.tickTimers();
+      await until(() => a.session.steers.length === 1 && b.session.steers.length === 1);
+      a.session.push({
+        type: "timeline",
+        provider: "codex",
+        item: {
+          type: "tool_call",
+          callId: "a-tool",
+          name: "Bash",
+          status: "completed",
+          error: null,
+        },
+      });
+      b.session.push({
+        type: "timeline",
+        provider: "codex",
+        item: {
+          type: "tool_call",
+          callId: "b-tool",
+          name: "Bash",
+          status: "completed",
+          error: null,
+        },
+      });
+
+      // Fork: successful turns send no finish notices, so neither agent starts another turn.
+      b.session.completeTurn("B done");
+      a.session.completeTurn("A done");
+      await daemon.tickTimers();
+
+      await expect.poll(async () => (await daemon.store.list()).length, { timeout: 3000 }).toBe(0);
+      expect(a.session.turns).toHaveLength(1);
+      expect(b.session.turns).toHaveLength(1);
+      expect(daemon.notificationsReceived(a.session)).toBe(0);
+      expect(daemon.notificationsReceived(b.session)).toBe(0);
+    } finally {
+      await daemon.close();
+    }
+  });
+
+  test("reciprocal subscriptions with active background work (#11853) do not wake each other in a loop", async () => {
+    const home = await mkdtemp(join(tmpdir(), "finish-reciprocal-bg-"));
+    homes.push(home);
+    const daemon = await openIntegratedDaemon(home, {
+      canSteer: true,
+      onTurnStart: (_agentId, turn) => {
+        const parsed = parseAgentMessages(turn.prompt);
+        if (parsed?.every((m) => m.source?.kind === "agent-notification")) {
+          return ".";
+        }
+        return null;
+      },
+    });
+
+    try {
+      const a = await daemon.createAgent("Agent A");
+      const b = await daemon.createAgent("Agent B");
+      a.session.pendingWakeup = true;
+      b.session.pendingWakeup = true;
+
+      await daemon.sendHumanPrompt(a.id, "Start A bg");
+      await daemon.sendHumanPrompt(b.id, "Start B bg");
+      await until(() => a.session.turns.length === 1 && b.session.turns.length === 1);
+
+      await daemon.sendAgentPrompt(a.id, b.id, "Watch B");
+      await daemon.sendAgentPrompt(b.id, a.id, "Watch A");
+      await until(() => a.session.steers.length === 1 && b.session.steers.length === 1);
+      a.session.push({
+        type: "timeline",
+        provider: "codex",
+        item: {
+          type: "tool_call",
+          callId: "a-tool",
+          name: "Bash",
+          status: "completed",
+          error: null,
+        },
+      });
+      b.session.push({
+        type: "timeline",
+        provider: "codex",
+        item: {
+          type: "tool_call",
+          callId: "b-tool",
+          name: "Bash",
+          status: "completed",
+          error: null,
+        },
+      });
+
+      b.session.completeTurn("B waiting on bg");
+      a.session.completeTurn("A waiting on bg");
+      // Both watches follow the pending background work silently.
+      await expect.poll(async () => (await daemon.store.list()).filter(isFollowing).length).toBe(2);
+
+      // Give any potential feedback turns plenty of time to fire.
+      await new Promise((resolve) => setTimeout(resolve, 150));
+      expect(daemon.notificationsReceived(a.session)).toBe(0);
+      expect(daemon.notificationsReceived(b.session)).toBe(0);
+
+      // Once background work settles on both sides, both watches clear without notices.
+      a.session.pendingWakeup = false;
+      a.session.startAutonomousTurn("A bg done");
+      b.session.pendingWakeup = false;
+      b.session.startAutonomousTurn("B bg done");
+      await expect.poll(async () => (await daemon.store.list()).length, { timeout: 3000 }).toBe(0);
+      expect(daemon.notificationsReceived(a.session)).toBe(0);
+      expect(daemon.notificationsReceived(b.session)).toBe(0);
+    } finally {
+      await daemon.close();
+    }
+  });
+
+  test("parent and child with reciprocal watches while parent waits on another child (#11589) do not loop", async () => {
+    const home = await mkdtemp(join(tmpdir(), "finish-parent-child-sibling-"));
+    homes.push(home);
+    const daemon = await openIntegratedDaemon(home, {
+      canSteer: true,
+      onTurnStart: (_agentId, turn) => {
+        const parsed = parseAgentMessages(turn.prompt);
+        if (parsed?.every((m) => m.source?.kind === "agent-notification")) {
+          return "Noted";
+        }
+        return null;
+      },
+    });
+
+    try {
+      const parent = await daemon.createAgent("Parent");
+      const c1 = await daemon.createAgent("Child 1");
+      const c2 = await daemon.createAgent("Child 2");
+
+      await daemon.sendHumanPrompt(parent.id, "Parent work");
+      await until(() => parent.session.turns.length === 1);
+
+      await daemon.sendAgentPrompt(parent.id, c1.id, "C1 task");
+      await daemon.sendAgentPrompt(parent.id, c2.id, "C2 long task");
+      await until(() => c1.session.turns.length === 1 && c2.session.turns.length === 1);
+
+      // C1 reports to Parent with notifyOnFinish=true -> reciprocal watches between Parent and C1 while C2 runs.
+      await daemon.sendAgentPrompt(c1.id, parent.id, "C1 interim report");
+      await until(() => parent.session.steers.length === 1);
+      c1.session.push({
+        type: "timeline",
+        provider: "codex",
+        item: {
+          type: "tool_call",
+          callId: "c1-tool",
+          name: "Bash",
+          status: "completed",
+          error: null,
+        },
+      });
+
+      c1.session.completeTurn("C1 finished turn 1");
+      parent.session.completeTurn("Parent finished turn 1");
+
+      // No notices and no loop while C2 continues running.
+      await new Promise((resolve) => setTimeout(resolve, 150));
+      expect(daemon.notificationsReceived(parent.session)).toBe(0);
+      expect(daemon.notificationsReceived(c1.session)).toBe(0);
+
+      // Once C2 finishes, everyone settles cleanly.
+      c2.session.completeTurn("C2 done");
+      await expect.poll(async () => (await daemon.store.list()).length, { timeout: 3000 }).toBe(0);
+      expect(daemon.notificationsReceived(parent.session)).toBe(0);
+    } finally {
+      await daemon.close();
+    }
+  });
+
+  test("real queued prompts and #6346 background wakeups still count as pending work", async () => {
+    const home = await mkdtemp(join(tmpdir(), "finish-real-work-"));
+    homes.push(home);
+    const daemon = await openIntegratedDaemon(home, {
+      canSteer: false,
+      manualTimers: true,
+    });
+
+    try {
+      const parent = await daemon.createAgent("Parent");
+      const child = await daemon.createAgent("Child");
+
+      // Case 1: Child ends Turn 1 while a real human prompt is queued on it.
+      await daemon.sendAgentPrompt(parent.id, child.id, "First task", "queue");
+      await daemon.tickTimers();
+      await until(() => child.session.turns.length === 1);
+
+      await daemon.delivery.enqueue({
+        recipientId: child.id,
+        text: "Real human follow-up",
+        activeTurnBehavior: "queue",
+      });
+      child.session.completeTurn("Interim reply");
+      // The queued prompt counts as pending work: the watch follows silently.
+      await expect.poll(async () => (await daemon.store.list()).some(isFollowing)).toBe(true);
+      await until(() => child.session.turns.length === 2);
+      child.session.completeTurn("Final after human prompt");
+      await expect.poll(async () => (await daemon.store.list()).length).toBe(0);
+
+      // Case 2: Child ends Turn 1 with background work (#6346) that wakes it autonomously.
+      child.session.pendingWakeup = true;
+      await daemon.sendAgentPrompt(parent.id, child.id, "Start bg work", "queue");
+      await daemon.tickTimers();
+      await until(() => child.session.turns.length === 3);
+      child.session.completeTurn("Spawned bg");
+      await expect.poll(async () => (await daemon.store.list()).some(isFollowing)).toBe(true);
+
+      child.session.pendingWakeup = false;
+      child.session.startAutonomousTurn("BG complete");
+      await expect.poll(async () => (await daemon.store.list()).length, { timeout: 3000 }).toBe(0);
+      expect(daemon.notificationsReceived(parent.session)).toBe(0);
+    } finally {
+      await daemon.close();
+    }
+  });
+
+  test("mixed batch (finish notice + real prompt in same turn) still counts as real work", async () => {
+    const home = await mkdtemp(join(tmpdir(), "finish-mixed-batch-"));
+    homes.push(home);
+    const daemon = await openIntegratedDaemon(home, {
+      canSteer: false,
+      manualTimers: true,
+    });
+
+    try {
+      const parent = await daemon.createAgent("Parent");
+      const middle = await daemon.createAgent("Middle");
+      const sub = await daemon.createAgent("Sub");
+
+      // Parent watches Middle; Middle watches Sub.
+      await daemon.sendAgentPrompt(parent.id, middle.id, "Coordinate", "queue");
+      await daemon.sendAgentPrompt(middle.id, sub.id, "Subtask", "queue");
+      await daemon.tickTimers();
+      await until(() => middle.session.turns.length === 1 && sub.session.turns.length === 1);
+
+      // Sub finishes silently; a notice from another watch and a real prompt queue on Middle.
+      sub.session.completeTurn("Sub done");
+      await until(() => !daemon.finishSubscriptions.hasPendingForCaller(middle.id));
+      await daemon.delivery.enqueue({
+        recipientId: middle.id,
+        source: { kind: "agent-notification", agentId: sub.id, event: "errored" },
+        text: "Sub errored",
+        activeTurnBehavior: "queue",
+      });
+      await daemon.delivery.enqueue({
+        recipientId: middle.id,
+        text: "Real prompt batched with notice",
+        activeTurnBehavior: "queue",
+      });
+
+      // Middle finishes Turn 1 while mixed batch [notice, real prompt] is queued -> counts as queued messages.
+      middle.session.completeTurn("Middle waiting on batch");
+      await expect.poll(async () => (await daemon.store.list()).some(isFollowing)).toBe(true);
+      await daemon.tickTimers();
+
+      // Mixed batch starts Middle Turn 2 -> Turn 2 MUST count as real work ("turn") while running!
+      await until(() => middle.session.turns.length === 2);
+      expect(
+        daemon.observation.pendingWork({
+          id: "probe",
+          callerAgentId: parent.id,
+          childAgentId: middle.id,
+        }),
+      ).toContain("turn");
+
+      middle.session.completeTurn("Middle final after mixed batch");
+      await expect.poll(async () => (await daemon.store.list()).length, { timeout: 3000 }).toBe(0);
+      expect(daemon.notificationsReceived(parent.session)).toBe(0);
+    } finally {
+      await daemon.close();
+    }
+  });
+
+  test("steering a real prompt into a running notification-only turn promotes it to real work", async () => {
+    const home = await mkdtemp(join(tmpdir(), "finish-steer-upgrade-"));
+    homes.push(home);
+    const daemon = await openIntegratedDaemon(home, {
+      canSteer: true,
+      manualTimers: true,
+    });
+
+    try {
+      const parent = await daemon.createAgent("Parent");
+      const child = await daemon.createAgent("Child");
+
+      // Enqueue a pure finish notice onto idle child -> starts a notification-only turn.
+      await daemon.delivery.enqueue({
+        recipientId: child.id,
+        source: {
+          kind: "agent-notification",
+          agentId: "other",
+          event: "finished",
+        },
+        text: "Other finished",
+        activeTurnBehavior: "steer",
+      });
+      await daemon.tickTimers();
+      await until(() => child.session.turns.length === 1);
+
+      // Notification-only turn does NOT count as pendingWork.
+      expect(
+        daemon.observation.pendingWork({
+          id: "probe",
+          callerAgentId: parent.id,
+          childAgentId: child.id,
+        }),
+      ).toEqual([]);
+
+      // Steer a real prompt into the running notification-only turn.
+      await daemon.delivery.enqueue({
+        recipientId: child.id,
+        source: { kind: "agent-message", agentId: parent.id },
+        text: "Now also do real work",
+        activeTurnBehavior: "steer",
+      });
+      await until(() => child.session.steers.length === 1);
+
+      expect(
+        daemon.observation.pendingWork({
+          id: "probe",
+          callerAgentId: parent.id,
+          childAgentId: child.id,
+        }),
+      ).toContain("turn");
+
+      child.session.completeTurn("Real work done");
+    } finally {
+      await daemon.close();
+    }
+  });
+
+  test("queued finish notice still does not count as pendingWork across SQLite daemon restart", async () => {
+    const home = await mkdtemp(join(tmpdir(), "finish-sqlite-restart-"));
+    homes.push(home);
+    const first = await openIntegratedDaemon(home, {
+      canSteer: false,
+      manualTimers: true,
+    });
+
+    const a = await first.createAgent("Agent A");
+    const b = await first.createAgent("Agent B");
+
+    await first.sendHumanPrompt(a.id, "A task", "queue");
+    await first.sendHumanPrompt(b.id, "B task", "queue");
+    await first.tickTimers();
+    await until(() => a.session.turns.length === 1 && b.session.turns.length === 1);
+
+    await first.sendAgentPrompt(a.id, b.id, "Ask B", "queue");
+    await first.sendAgentPrompt(b.id, a.id, "Ask A", "queue");
+    a.session.completeTurn("A turn 1 done");
+    b.session.completeTurn("B turn 1 done");
+    await first.tickTimers();
+    await until(() => a.session.turns.length === 2 && b.session.turns.length === 2);
+
+    // B finishes Turn 2 silently; a notice from another watch queues on A in SQLite before restart.
+    b.session.completeTurn("B done before restart");
+    await first.delivery.enqueue({
+      recipientId: a.id,
+      source: { kind: "agent-notification", agentId: b.id, event: "errored" },
+      text: "Other errored",
+      activeTurnBehavior: "queue",
+    });
+    await expect
+      .poll(async () => (await first.delivery.list(a.id)).items.length, {
+        timeout: 3000,
+      })
+      .toBe(1);
+    expect((await first.delivery.list(a.id)).items[0]?.source?.kind).toBe("agent-notification");
+    await first.close();
+
+    // Reopen daemon against the same home & SQLite database, holding resume so we can inspect the restored queue.
+    const resumed = deferred<void>();
+    const second = await openIntegratedDaemon(home, {
+      canSteer: false,
+      waitForResume: () => resumed.promise,
+      onTurnStart: (_agentId, turn) => {
+        const parsed = parseAgentMessages(turn.prompt);
+        if (parsed?.every((m) => m.source?.kind === "agent-notification")) {
+          return "Ack after restart";
+        }
+        return null;
+      },
+    });
+
+    try {
+      // Restored queue on A still holds only the finish notice: must NOT count as pendingWork.
+      expect(second.delivery.hasPending(a.id)).toBe(true);
+      expect(
+        second.observation.pendingWork({
+          id: "probe",
+          callerAgentId: b.id,
+          childAgentId: a.id,
+        }),
+      ).toEqual([]);
+
+      resumed.resolve();
+      await expect.poll(async () => (await second.store.list()).length, { timeout: 3000 }).toBe(0);
+    } finally {
+      resumed.resolve();
+      await second.close();
+    }
+  });
+});
+
+describe("agents a caller awaits", () => {
+  test("counts each distinct agent the caller holds an open subscription on, on any host", async () => {
+    const state = await scenario();
+    expect(state.service.awaitedCount("parent")).toBe(0);
+    await state.service.register({
+      callerAgentId: "parent",
+      childAgentId: "a",
+    });
+    await state.service.register({
+      callerAgentId: "parent",
+      childAgentId: "b",
+    });
+    await state.service.register({
+      callerAgentId: "parent",
+      childAgentId: "a",
+      serverId: "remote",
+    });
+    await state.service.register({ callerAgentId: "other", childAgentId: "a" });
+    expect(state.service.awaitedCount("parent")).toBe(3);
+    expect(state.service.awaitedCount("other")).toBe(1);
+    expect(state.service.awaitedCount("child")).toBe(0);
+  });
+
+  test("a second prompt to the same agent does not count it twice", async () => {
+    const state = await scenario();
+    await state.service.register(intent);
+    await state.service.register(intent);
+    expect(state.service.awaitedCount("parent")).toBe(1);
+  });
+
+  test("stops counting an agent once it settles", async () => {
+    const state = await scenario();
+    await state.service.register({
+      callerAgentId: "parent",
+      childAgentId: "a",
+    });
+    await state.service.register({
+      callerAgentId: "parent",
+      childAgentId: "b",
+    });
+    await until(() => state.observation.waits.length === 2);
+    state.observation.waits[0]!.result.resolve(outcome("idle", "a"));
+    await until(() => state.service.awaitedCount("parent") === 1);
+    expect(state.delivery.prompts).toEqual([]);
+  });
+
+  test("tells listeners when the number changed, and only then", async () => {
+    const state = await scenario();
+    const changed: string[] = [];
+    const unsubscribe = state.service.onAwaitedChange((agentId) => changed.push(agentId));
+    await state.service.register(intent);
+    expect(changed).toEqual(["parent"]);
+    // The same agent again replaces the first subscription: the number is still 1.
+    await state.service.register(intent);
+    expect(changed).toEqual(["parent"]);
+    await state.service.register({
+      callerAgentId: "parent",
+      childAgentId: "b",
+    });
+    expect(changed).toEqual(["parent", "parent"]);
+    await until(() => state.observation.waits.length >= 2);
+    state.observation.waits
+      .find((wait) => wait.childAgentId === "b")!
+      .result.resolve(outcome("idle", "b"));
+    await until(() => changed.length === 3);
+    unsubscribe();
+    await state.service.register({
+      callerAgentId: "parent",
+      childAgentId: "c",
+    });
+    expect(changed).toHaveLength(3);
+  });
+
+  test("a rejected prompt gives its registration back", async () => {
+    const state = await scenario();
+    const changed: number[] = [];
+    state.service.onAwaitedChange((agentId) => changed.push(state.service.awaitedCount(agentId)));
+    const registration = await state.service.register(intent, true);
+    await registration.reject();
+    expect(changed).toEqual([1, 0]);
+    expect(state.service.awaitedCount("parent")).toBe(0);
+  });
+
+  test("withdrawing the message stops counting its agent", async () => {
+    const state = await scenario();
+    await state.service.register({ ...intent, messageId: "queued" });
+    expect(state.service.awaitedCount("parent")).toBe(1);
+    await state.service.withdraw("queued");
+    expect(state.service.awaitedCount("parent")).toBe(0);
   });
 });

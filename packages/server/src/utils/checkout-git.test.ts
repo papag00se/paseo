@@ -43,7 +43,6 @@ import {
   pullCurrentBranch,
   pushCurrentBranch,
   resolveBranchCheckout,
-  resolveRepositoryDefaultBranch,
   parseWorktreeList,
   renameCurrentBranch,
   isPaseoWorktreePath,
@@ -52,6 +51,7 @@ import {
   updateCheckoutIndex,
 } from "./checkout-git.js";
 import { startGitCommandMetrics, stopGitCommandMetrics } from "./run-git-command.js";
+import { resolveRepositoryDefaultBranch } from "./worktree-base-ref.js";
 import { createForgeResolver } from "../services/forge-resolver.js";
 import { GitHubCommandError, GitHubCliMissingError } from "../services/github-service.js";
 import type { CurrentPullRequestStatus, ForgeService } from "../services/forge-service.js";
@@ -109,8 +109,16 @@ function getTemplateRepoDir(): string {
   templateRepoDir = join(templateRepoRoot, "repo");
   mkdirSync(templateRepoDir, { recursive: true });
   execFileSync("git", ["init", "-b", "main"], { cwd: templateRepoDir });
-  execFileSync("git", ["config", "user.email", "test@test.com"], { cwd: templateRepoDir });
-  execFileSync("git", ["config", "user.name", "Test"], { cwd: templateRepoDir });
+  execFileSync("git", ["config", "user.email", "test@test.com"], {
+    cwd: templateRepoDir,
+  });
+  execFileSync("git", ["config", "user.name", "Test"], {
+    cwd: templateRepoDir,
+  });
+  execFileSync("git", ["config", "commit.gpgsign", "false"], {
+    cwd: templateRepoDir,
+  });
+  execFileSync("git", ["config", "gc.auto", "0"], { cwd: templateRepoDir });
   writeFileSync(join(templateRepoDir, "file.txt"), "hello\n");
   execFileSync("git", ["add", "."], { cwd: templateRepoDir });
   execFileSync("git", ["-c", "commit.gpgsign=false", "commit", "-m", "initial"], {
@@ -149,7 +157,10 @@ function createGitHubServiceForStatus(
   return {
     listPullRequests: async () => [],
     listIssues: async () => [],
-    searchIssuesAndPrs: async () => ({ items: [], githubFeaturesEnabled: true }),
+    searchIssuesAndPrs: async () => ({
+      items: [],
+      githubFeaturesEnabled: true,
+    }),
     getPullRequest: async () => ({
       number: 1,
       title: "PR",
@@ -253,22 +264,34 @@ function setupRemoteTrackingMain(
   repoDir: string,
   tempDir: string,
   remoteName = "origin",
-): { remoteDir: string; cloneDir: string } {
+): { remoteDir: string; cloneUpstream: () => string } {
   const remoteDir = join(tempDir, "remote.git");
-  const cloneDir = join(tempDir, "upstream-clone");
   execFileSync("git", ["init", "--bare", "-b", "main", remoteDir]);
-  execFileSync("git", ["remote", "add", remoteName, remoteDir], { cwd: repoDir });
+  execFileSync("git", ["remote", "add", remoteName, remoteDir], {
+    cwd: repoDir,
+  });
   execFileSync("git", ["push", "-u", remoteName, "main"], { cwd: repoDir });
-  execFileSync("git", ["clone", remoteDir, cloneDir]);
-  execFileSync("git", ["config", "user.email", "test@test.com"], { cwd: cloneDir });
-  execFileSync("git", ["config", "user.name", "Test"], { cwd: cloneDir });
-  return { remoteDir, cloneDir };
+
+  return {
+    remoteDir,
+    cloneUpstream() {
+      const cloneDir = join(tempDir, "upstream-clone");
+      execFileSync("git", ["clone", remoteDir, cloneDir]);
+      execFileSync("git", ["config", "user.email", "test@test.com"], {
+        cwd: cloneDir,
+      });
+      execFileSync("git", ["config", "user.name", "Test"], { cwd: cloneDir });
+      return cloneDir;
+    },
+  };
 }
 
 function commitFile(cwd: string, path: string, content: string, message: string): void {
   writeFileSync(join(cwd, path), content);
   execFileSync("git", ["add", path], { cwd });
-  execFileSync("git", ["-c", "commit.gpgsign=false", "commit", "-m", message], { cwd });
+  execFileSync("git", ["-c", "commit.gpgsign=false", "commit", "-m", message], {
+    cwd,
+  });
 }
 
 describe("checkout git utilities", () => {
@@ -322,9 +345,44 @@ describe("checkout git utilities", () => {
     });
   });
 
+  it("resolves bare base changes to the remote and preserves explicit local choices", async () => {
+    setupRemoteTrackingMain(repoDir, tempDir);
+    const worktree = await createLegacyWorktreeForTest({
+      cwd: repoDir,
+      branchName: "feature/change-base",
+      baseBranch: "refs/heads/main",
+      worktreeSlug: "change-base",
+      paseoHome,
+      runSetup: false,
+    });
+    const context = { paseoHome };
+    await expect(
+      setCheckoutBaseBranch({
+        cwd: worktree.worktreePath,
+        baseRef: "main",
+        context,
+      }),
+    ).resolves.toBe("refs/remotes/origin/main");
+    expect(await readPaseoWorktreeMetadata(worktree.worktreePath)).toMatchObject({
+      baseRef: "refs/remotes/origin/main",
+    });
+    await expect(
+      setCheckoutBaseBranch({
+        cwd: worktree.worktreePath,
+        baseRef: "refs/heads/main",
+        context,
+      }),
+    ).resolves.toBe("refs/heads/main");
+    expect(await readPaseoWorktreeMetadata(worktree.worktreePath)).toMatchObject({
+      baseRef: "refs/heads/main",
+    });
+  });
+
   it("lists exact local and all remote refs separately for the base picker", async () => {
     execFileSync("git", ["branch", "release"], { cwd: repoDir });
-    execFileSync("git", ["update-ref", "refs/remotes/origin/release", "HEAD"], { cwd: repoDir });
+    execFileSync("git", ["update-ref", "refs/remotes/origin/release", "HEAD"], {
+      cwd: repoDir,
+    });
     execFileSync("git", ["update-ref", "refs/remotes/upstream/release", "HEAD"], { cwd: repoDir });
     const suggestions = await listBranchSuggestions(repoDir, {
       refMode: "exact",
@@ -356,7 +414,10 @@ describe("checkout git utilities", () => {
     const adapter = createGitHubServiceForStatus(null);
     adapter.createPullRequest = async () => {
       adapterReached = true;
-      return { url: "https://gitlab.com/group/proj/-/merge_requests/7", number: 7 };
+      return {
+        url: "https://gitlab.com/group/proj/-/merge_requests/7",
+        number: 7,
+      };
     };
 
     const result = await createPullRequest(
@@ -372,6 +433,38 @@ describe("checkout git utilities", () => {
     });
   });
 
+  it("targets the branch of a base on a remote whose name contains a slash", async () => {
+    const { remoteDir } = setupRemoteTrackingMain(repoDir, tempDir);
+    execFileSync("git", ["remote", "add", "team/company", remoteDir], {
+      cwd: repoDir,
+    });
+    execFileSync("git", ["fetch", "team/company"], { cwd: repoDir });
+    const worktree = await createLegacyWorktreeForTest({
+      cwd: repoDir,
+      branchName: "feature/team-pr",
+      baseBranch: "team/company/main",
+      worktreeSlug: "team-pr",
+      paseoHome,
+      runSetup: false,
+    });
+    expect(await readPaseoWorktreeMetadata(worktree.worktreePath)).toMatchObject({
+      baseRef: "refs/remotes/team/company/main",
+    });
+    commitFile(worktree.worktreePath, "change.txt", "feature work\n", "feature");
+    const targets: string[] = [];
+    const adapter = createGitHubServiceForStatus(null);
+    adapter.createPullRequest = async ({ base }) => {
+      targets.push(base);
+      return { url: "https://github.com/getpaseo/paseo/pull/2", number: 2 };
+    };
+
+    await createPullRequest(worktree.worktreePath, { title: "Add thing", body: "desc" }, adapter, {
+      paseoHome,
+    });
+
+    expect(targets).toEqual(["main"]);
+  });
+
   it("resolves a gitlab remote through the resolver and creates via the gitlab adapter", async () => {
     // origin is a real local bare repo so the push succeeds; the resolver reads a
     // gitlab remote URL (injected) so it selects the gitlab adapter from the host.
@@ -380,7 +473,10 @@ describe("checkout git utilities", () => {
     const adapter = createGitHubServiceForStatus(null);
     adapter.createPullRequest = async () => {
       adapterReached = true;
-      return { url: "https://gitlab.com/group/proj/-/merge_requests/9", number: 9 };
+      return {
+        url: "https://gitlab.com/group/proj/-/merge_requests/9",
+        number: 9,
+      };
     };
 
     const resolver = createForgeResolver({
@@ -417,7 +513,9 @@ describe("checkout git utilities", () => {
       },
     );
 
-    await expect(getCheckoutStatus(nonGitDir, { logger })).resolves.toEqual({ isGit: false });
+    await expect(getCheckoutStatus(nonGitDir, { logger })).resolves.toEqual({
+      isGit: false,
+    });
     expect(records).toEqual([]);
   });
 
@@ -456,7 +554,9 @@ describe("checkout git utilities", () => {
       },
     );
 
-    await expect(getCheckoutStatus(missingDir, { logger })).resolves.toEqual({ isGit: false });
+    await expect(getCheckoutStatus(missingDir, { logger })).resolves.toEqual({
+      isGit: false,
+    });
     expect(records).toEqual([
       expect.objectContaining({
         level: 40,
@@ -513,7 +613,9 @@ describe("checkout git utilities", () => {
   });
 
   it("returns the branch being rebased when HEAD is detached during a rebase", async () => {
-    execFileSync("git", ["checkout", "-b", "feature/rebase-test"], { cwd: repoDir });
+    execFileSync("git", ["checkout", "-b", "feature/rebase-test"], {
+      cwd: repoDir,
+    });
     writeFileSync(join(repoDir, "file.txt"), "feature\n");
     execFileSync("git", ["add", "file.txt"], { cwd: repoDir });
     execFileSync("git", ["-c", "commit.gpgsign=false", "commit", "-m", "feature change"], {
@@ -541,17 +643,25 @@ describe("checkout git utilities", () => {
 
     const result = await renameCurrentBranch(repoDir, "feature/new-name");
 
-    const currentBranch = execSync("git branch --show-current", { cwd: repoDir }).toString().trim();
+    const currentBranch = execSync("git branch --show-current", {
+      cwd: repoDir,
+    })
+      .toString()
+      .trim();
     expect(currentBranch).toBe("feature/new-name");
     expect(result).toEqual({
       previousBranch: "feature/old-name",
       currentBranch: "feature/new-name",
     });
     expect(() =>
-      execSync("git show-ref --verify refs/heads/feature/old-name", { cwd: repoDir }),
+      execSync("git show-ref --verify refs/heads/feature/old-name", {
+        cwd: repoDir,
+      }),
     ).toThrow();
     expect(
-      execSync("git show-ref --verify refs/heads/feature/new-name", { cwd: repoDir })
+      execSync("git show-ref --verify refs/heads/feature/new-name", {
+        cwd: repoDir,
+      })
         .toString()
         .trim(),
     ).toContain("refs/heads/feature/new-name");
@@ -567,12 +677,16 @@ describe("checkout git utilities", () => {
       "feature/old-name",
     );
     expect(
-      execSync("git show-ref --verify refs/heads/feature/old-name", { cwd: repoDir })
+      execSync("git show-ref --verify refs/heads/feature/old-name", {
+        cwd: repoDir,
+      })
         .toString()
         .trim(),
     ).toContain("refs/heads/feature/old-name");
     expect(
-      execSync("git show-ref --verify refs/heads/feature/new-name", { cwd: repoDir })
+      execSync("git show-ref --verify refs/heads/feature/new-name", {
+        cwd: repoDir,
+      })
         .toString()
         .trim(),
     ).toContain("refs/heads/feature/new-name");
@@ -595,16 +709,24 @@ describe("checkout git utilities", () => {
 
     const cleanStatus = await getCheckoutStatus(repoDir);
     expect(cleanStatus.isDirty).toBe(false);
-    const message = execFileSync("git", ["log", "-1", "--pretty=%B"], { cwd: repoDir })
+    const message = execFileSync("git", ["log", "-1", "--pretty=%B"], {
+      cwd: repoDir,
+    })
       .toString()
       .trim();
     expect(message).toBe("update file");
   });
 
   it("counts untracked files as dirty when the repository hides them from status", async () => {
-    execFileSync("git", ["config", "status.showUntrackedFiles", "no"], { cwd: repoDir });
+    execFileSync("git", ["config", "status.showUntrackedFiles", "no"], {
+      cwd: repoDir,
+    });
     writeFileSync(join(repoDir, "new-file.txt"), "not yet added\n");
-    expect(execFileSync("git", ["status", "--porcelain"], { cwd: repoDir }).toString()).toBe("");
+    expect(
+      execFileSync("git", ["status", "--porcelain"], {
+        cwd: repoDir,
+      }).toString(),
+    ).toBe("");
 
     expect((await getCheckoutStatus(repoDir)).isDirty).toBe(true);
     expect((await getCheckoutWorktreeState(repoDir, {})).isDirty).toBe(true);
@@ -613,7 +735,9 @@ describe("checkout git utilities", () => {
   it("honors commit signing configuration", async () => {
     execFileSync("git", ["config", "commit.gpgsign", "true"], { cwd: repoDir });
     execFileSync("git", ["config", "gpg.format", "openpgp"], { cwd: repoDir });
-    execFileSync("git", ["config", "gpg.program", process.execPath], { cwd: repoDir });
+    execFileSync("git", ["config", "gpg.program", process.execPath], {
+      cwd: repoDir,
+    });
     writeFileSync(join(repoDir, "file.txt"), "signed\n");
 
     await expect(commitAll(repoDir, "signed update")).rejects.toThrow("failed to sign the data");
@@ -667,7 +791,9 @@ describe("checkout git utilities", () => {
       const original = Array.from({ length: 12 }, (_, index) => `line ${index + 1}`);
       commitFile(repoDir, oldPath, original.join("\n") + "\n", "file to rename");
       if (mode === "base") {
-        execFileSync("git", ["checkout", "-b", "feature/rename"], { cwd: repoDir });
+        execFileSync("git", ["checkout", "-b", "feature/rename"], {
+          cwd: repoDir,
+        });
       }
       execFileSync("git", ["mv", oldPath, path], { cwd: repoDir });
       const edited = [...original];
@@ -676,7 +802,9 @@ describe("checkout git utilities", () => {
       execFileSync("git", ["add", path], { cwd: repoDir });
 
       expect(
-        execFileSync("git", ["diff", "--name-status", "HEAD"], { cwd: repoDir }).toString(),
+        execFileSync("git", ["diff", "--name-status", "HEAD"], {
+          cwd: repoDir,
+        }).toString(),
       ).toMatch(/R\d+\t/);
       if (mode === "base") {
         execFileSync("git", ["-c", "commit.gpgsign=false", "commit", "-m", "rename and edit"], {
@@ -717,7 +845,9 @@ describe("checkout git utilities", () => {
     writeFileSync(join(repoDir, "source.txt"), original.replace("line 6", "edited line 6"));
     execFileSync("git", ["add", "copy.txt", "source.txt"], { cwd: repoDir });
     expect(
-      execFileSync("git", ["diff", "--name-status", "HEAD"], { cwd: repoDir }).toString(),
+      execFileSync("git", ["diff", "--name-status", "HEAD"], {
+        cwd: repoDir,
+      }).toString(),
     ).toContain("C100\tsource.txt\tcopy.txt");
 
     const diff = await getCheckoutDiff(repoDir, {
@@ -731,7 +861,11 @@ describe("checkout git utilities", () => {
         additions: 0,
         deletions: 0,
       }),
-      expect.objectContaining({ path: "source.txt", additions: 1, deletions: 1 }),
+      expect.objectContaining({
+        path: "source.txt",
+        additions: 1,
+        deletions: 1,
+      }),
     ]);
     expect(diff.diff.match(/^diff --git a\/source.txt b\/source.txt$/gm)).toHaveLength(1);
     expect(diff.diff).toContain("copy from source.txt");
@@ -747,7 +881,9 @@ describe("checkout git utilities", () => {
     writeFileSync(join(repoDir, "source.txt"), original + "added source line\n".repeat(80_000));
     execFileSync("git", ["add", "copy.txt", "source.txt"], { cwd: repoDir });
     expect(
-      execFileSync("git", ["diff", "--name-status", "HEAD"], { cwd: repoDir }).toString(),
+      execFileSync("git", ["diff", "--name-status", "HEAD"], {
+        cwd: repoDir,
+      }).toString(),
     ).toContain("C100\tsource.txt\tcopy.txt");
 
     const diff = await getCheckoutDiff(repoDir, {
@@ -763,7 +899,11 @@ describe("checkout git utilities", () => {
         hunks: [],
         status: "ok",
       }),
-      expect.objectContaining({ path: "source.txt", status: "too_large", hunks: [] }),
+      expect.objectContaining({
+        path: "source.txt",
+        status: "too_large",
+        hunks: [],
+      }),
     ]);
     expect(diff.diff).toContain("copy from source.txt");
     expect(diff.diff).toContain("copy to copy.txt");
@@ -792,8 +932,12 @@ describe("checkout git utilities", () => {
     execFileSync("git", ["remote", "add", "fork", "git@github.com:contributor/repo.git"], {
       cwd: repoDir,
     });
-    execFileSync("git", ["config", "branch.main.remote", "fork"], { cwd: repoDir });
-    execFileSync("git", ["config", "branch.main.merge", "refs/heads/main"], { cwd: repoDir });
+    execFileSync("git", ["config", "branch.main.remote", "fork"], {
+      cwd: repoDir,
+    });
+    execFileSync("git", ["config", "branch.main.merge", "refs/heads/main"], {
+      cwd: repoDir,
+    });
 
     startGitCommandMetrics();
     const facts = await getCheckoutSnapshotFacts(repoDir, { paseoHome });
@@ -829,7 +973,10 @@ describe("checkout git utilities", () => {
     __resetCheckoutShortstatCacheForTests();
     __resetPullRequestStatusCacheForTests();
     startGitCommandMetrics();
-    const statusWithFacts = await getCheckoutStatus(repoDir, { paseoHome, facts });
+    const statusWithFacts = await getCheckoutStatus(repoDir, {
+      paseoHome,
+      facts,
+    });
     const shortstatWithFacts = await getCheckoutShortstat(
       repoDir,
       { paseoHome, facts },
@@ -904,7 +1051,10 @@ const x = 1;
 
     writeFileSync(join(repoDir, "example.ts"), updatedContent);
 
-    const diff = await getCheckoutDiff(repoDir, { mode: "uncommitted", includeStructured: true });
+    const diff = await getCheckoutDiff(repoDir, {
+      mode: "uncommitted",
+      includeStructured: true,
+    });
     const file = diff.structured?.find((entry) => entry.path === "example.ts");
     const removedLine = file?.hunks[0]?.lines.find((line) => line.type === "remove");
     const addedLine = file?.hunks[0]?.lines.find((line) => line.type === "add");
@@ -925,7 +1075,10 @@ const x = 1;
     writeFileSync(join(repoDir, "b/other.ts"), "const value = 2;\n");
     writeFileSync(join(repoDir, "file with space.ts"), "const value = 2;\n");
 
-    const diff = await getCheckoutDiff(repoDir, { mode: "uncommitted", includeStructured: true });
+    const diff = await getCheckoutDiff(repoDir, {
+      mode: "uncommitted",
+      includeStructured: true,
+    });
 
     expect(diff.structured?.map((file) => [file.path, file.hunks.length])).toEqual([
       ["a/example.ts", 1],
@@ -956,7 +1109,9 @@ const x = 1;
 
     const remoteDir = join(tempDir, "remote.git");
     execFileSync("git", ["init", "--bare", "-b", "main", remoteDir]);
-    execFileSync("git", ["remote", "add", "origin", remoteDir], { cwd: repoDir });
+    execFileSync("git", ["remote", "add", "origin", remoteDir], {
+      cwd: repoDir,
+    });
 
     const status = await getCheckoutStatus(repoDir);
     expect(status).toMatchObject({
@@ -970,11 +1125,15 @@ const x = 1;
     const remoteDir = join(tempDir, "remote.git");
     const cloneDir = join(tempDir, "clone");
     execFileSync("git", ["init", "--bare", "-b", "main", remoteDir]);
-    execFileSync("git", ["remote", "add", "origin", remoteDir], { cwd: repoDir });
+    execFileSync("git", ["remote", "add", "origin", remoteDir], {
+      cwd: repoDir,
+    });
     execFileSync("git", ["push", "-u", "origin", "main"], { cwd: repoDir });
 
     execFileSync("git", ["clone", remoteDir, cloneDir]);
-    execFileSync("git", ["config", "user.email", "test@test.com"], { cwd: cloneDir });
+    execFileSync("git", ["config", "user.email", "test@test.com"], {
+      cwd: cloneDir,
+    });
     execFileSync("git", ["config", "user.name", "Test"], { cwd: cloneDir });
     writeFileSync(join(cloneDir, "file.txt"), "remote\n");
     execFileSync("git", ["add", "file.txt"], { cwd: cloneDir });
@@ -1005,7 +1164,7 @@ const x = 1;
     const metrics = stopGitCommandMetrics();
     const upstreamCountCommands = metrics.commands.filter(
       (command) =>
-        command.args[0] === "for-each-ref" && command.args.join(" ").includes("%(upstream)"),
+        command.args[0] === "for-each-ref" && command.args.join(" ").includes("%(upstream:track"),
     );
 
     expect(divergedStatus.isGit).toBe(true);
@@ -1027,7 +1186,9 @@ const x = 1;
     setupRemoteTrackingMain(repoDir, tempDir);
     const forkDir = join(tempDir, "fork.git");
     execFileSync("git", ["init", "--bare", "-b", "main", forkDir]);
-    execFileSync("git", ["remote", "add", "upstream", forkDir], { cwd: repoDir });
+    execFileSync("git", ["remote", "add", "upstream", forkDir], {
+      cwd: repoDir,
+    });
     execFileSync("git", ["push", "-u", "upstream", "main"], { cwd: repoDir });
 
     const status = await getCheckoutStatus(repoDir);
@@ -1043,7 +1204,9 @@ const x = 1;
     setupRemoteTrackingMain(repoDir, tempDir);
     execFileSync("git", ["checkout", "-b", "feature"], { cwd: repoDir });
     commitFile(repoDir, "feature.txt", "feature\n", "feature commit");
-    execFileSync("git", ["push", "-u", "origin", "HEAD:other-name"], { cwd: repoDir });
+    execFileSync("git", ["push", "-u", "origin", "HEAD:other-name"], {
+      cwd: repoDir,
+    });
 
     const status = await getCheckoutStatus(repoDir);
     expect(status.isGit).toBe(true);
@@ -1051,13 +1214,18 @@ const x = 1;
       return;
     }
     expect(status.upstreamRef).toBe("refs/remotes/origin/other-name");
-    expect(status).toMatchObject({ pullRemote: "origin", pushRemote: "origin" });
+    expect(status).toMatchObject({
+      pullRemote: "origin",
+      pushRemote: "origin",
+    });
   });
 
   it("reports the upstream when the repo's only remote is not origin", async () => {
     const forkDir = join(tempDir, "fork.git");
     execFileSync("git", ["init", "--bare", "-b", "main", forkDir]);
-    execFileSync("git", ["remote", "add", "upstream", forkDir], { cwd: repoDir });
+    execFileSync("git", ["remote", "add", "upstream", forkDir], {
+      cwd: repoDir,
+    });
     execFileSync("git", ["push", "-u", "upstream", "main"], { cwd: repoDir });
 
     const status = await getCheckoutStatus(repoDir);
@@ -1090,7 +1258,9 @@ const x = 1;
   it("reports origin as the first push remote when a push refspec names the branch on origin", async () => {
     setupRemoteTrackingMain(repoDir, tempDir);
     execFileSync("git", ["checkout", "-b", "feature"], { cwd: repoDir });
-    execFileSync("git", ["config", "branch.feature.pushRemote", "origin"], { cwd: repoDir });
+    execFileSync("git", ["config", "branch.feature.pushRemote", "origin"], {
+      cwd: repoDir,
+    });
     execFileSync("git", ["config", "remote.origin.push", "HEAD:refs/heads/published"], {
       cwd: repoDir,
     });
@@ -1138,14 +1308,18 @@ const x = 1;
 
   it("still publishes a branch that tracks a local branch to origin", async () => {
     const { remoteDir } = setupRemoteTrackingMain(repoDir, tempDir);
-    execFileSync("git", ["checkout", "-b", "feature", "--track", "main"], { cwd: repoDir });
+    execFileSync("git", ["checkout", "-b", "feature", "--track", "main"], {
+      cwd: repoDir,
+    });
     commitFile(repoDir, "feature.txt", "feature\n", "feature commit");
 
     const status = await getCheckoutStatus(repoDir);
     await pushCurrentBranch(repoDir);
 
     expect(status).toMatchObject({ pullRemote: ".", pushRemote: "origin" });
-    const localHead = execFileSync("git", ["rev-parse", "HEAD"], { cwd: repoDir })
+    const localHead = execFileSync("git", ["rev-parse", "HEAD"], {
+      cwd: repoDir,
+    })
       .toString()
       .trim();
     const remoteHead = execFileSync("git", [
@@ -1168,7 +1342,9 @@ const x = 1;
       execFileSync("git", ["init", "--bare", "-b", "main", forkDir]);
       execFileSync("git", ["remote", "add", "fork", forkDir], { cwd: repoDir });
       execFileSync("git", ["checkout", "-b", "release"], { cwd: repoDir });
-      execFileSync("git", ["config", "branch.release.pushRemote", "fork"], { cwd: repoDir });
+      execFileSync("git", ["config", "branch.release.pushRemote", "fork"], {
+        cwd: repoDir,
+      });
       commitFile(repoDir, "release.txt", "release\n", "release commit");
       execFileSync("git", ["tag", "release"], { cwd: repoDir });
 
@@ -1177,7 +1353,10 @@ const x = 1;
         "Git is set to push this branch to 'fork'",
       );
 
-      expect(status).toMatchObject({ upstreamState: "none", firstPushRemote: null });
+      expect(status).toMatchObject({
+        upstreamState: "none",
+        firstPushRemote: null,
+      });
       const originBranches = execFileSync("git", ["--git-dir", remoteDir, "branch", "--list"])
         .toString()
         .trim();
@@ -1188,14 +1367,19 @@ const x = 1;
       setupRemoteTrackingMain(repoDir, tempDir);
       execFileSync("git", ["checkout", "-b", "release"], { cwd: repoDir });
       commitFile(repoDir, "release.txt", "release\n", "release commit");
-      execFileSync("git", ["push", "-u", "origin", "release"], { cwd: repoDir });
+      execFileSync("git", ["push", "-u", "origin", "release"], {
+        cwd: repoDir,
+      });
       execFileSync("git", ["tag", "release"], { cwd: repoDir });
       execFileSync("git", ["push", "origin", "--delete", "refs/heads/release"], { cwd: repoDir });
       execFileSync("git", ["fetch", "--prune", "origin"], { cwd: repoDir });
 
       const status = await getCheckoutStatus(repoDir);
 
-      expect(status).toMatchObject({ upstreamState: "gone", aheadOfOrigin: null });
+      expect(status).toMatchObject({
+        upstreamState: "gone",
+        aheadOfOrigin: null,
+      });
     });
 
     it("pushes a branch that tracks a fork to the fork", async () => {
@@ -1211,7 +1395,9 @@ const x = 1;
 
       await pushCurrentBranch(repoDir);
 
-      const localHead = execFileSync("git", ["rev-parse", "HEAD"], { cwd: repoDir })
+      const localHead = execFileSync("git", ["rev-parse", "HEAD"], {
+        cwd: repoDir,
+      })
         .toString()
         .trim();
       const forkHead = execFileSync("git", [
@@ -1235,7 +1421,9 @@ const x = 1;
     const forkDir = join(tempDir, "fork.git");
     execFileSync("git", ["init", "--bare", "-b", "main", forkDir]);
     execFileSync("git", ["remote", "add", "fork", forkDir], { cwd: repoDir });
-    execFileSync("git", ["config", "remote.pushDefault", "fork"], { cwd: repoDir });
+    execFileSync("git", ["config", "remote.pushDefault", "fork"], {
+      cwd: repoDir,
+    });
     const worktree = await createLegacyWorktreeForTest({
       branchName: "worktree-feature",
       cwd: repoDir,
@@ -1249,9 +1437,14 @@ const x = 1;
     const status = await getCheckoutStatus(worktreeDir, { paseoHome });
     await pushCurrentBranch(worktreeDir, undefined, { paseoHome });
 
-    expect(status).toMatchObject({ upstreamState: "none", pushRemote: "origin" });
+    expect(status).toMatchObject({
+      upstreamState: "none",
+      pushRemote: "origin",
+    });
 
-    const localHead = execFileSync("git", ["rev-parse", "HEAD"], { cwd: worktreeDir })
+    const localHead = execFileSync("git", ["rev-parse", "HEAD"], {
+      cwd: worktreeDir,
+    })
       .toString()
       .trim();
     const remoteHead = execFileSync("git", [
@@ -1269,7 +1462,9 @@ const x = 1;
   it("reports a never-pushed branch and refuses its first push when origin is missing", async () => {
     const forkDir = join(tempDir, "fork.git");
     execFileSync("git", ["init", "--bare", "-b", "main", forkDir]);
-    execFileSync("git", ["remote", "add", "upstream", forkDir], { cwd: repoDir });
+    execFileSync("git", ["remote", "add", "upstream", forkDir], {
+      cwd: repoDir,
+    });
     execFileSync("git", ["checkout", "-b", "local-only"], { cwd: repoDir });
     commitFile(repoDir, "local-only.txt", "local\n", "local commit");
 
@@ -1292,7 +1487,8 @@ const x = 1;
   // Git decides whether a pull has something to pull. In a single-branch clone it pulls the one
   // fetched branch into a branch that has no upstream.
   it("pulls a branch with no upstream where git itself can pull", async () => {
-    const { remoteDir, cloneDir } = setupRemoteTrackingMain(repoDir, tempDir);
+    const { remoteDir, cloneUpstream } = setupRemoteTrackingMain(repoDir, tempDir);
+    const cloneDir = cloneUpstream();
     const singleBranchDir = join(tempDir, "single-branch");
     execFileSync("git", [
       "clone",
@@ -1310,8 +1506,12 @@ const x = 1;
     await pullCurrentBranch(singleBranchDir);
 
     expect(status).toMatchObject({ upstreamState: "none", pullRemote: null });
-    const pulledHead = execFileSync("git", ["rev-parse", "HEAD"], { cwd: singleBranchDir });
-    const remoteHead = execFileSync("git", ["rev-parse", "HEAD"], { cwd: cloneDir });
+    const pulledHead = execFileSync("git", ["rev-parse", "HEAD"], {
+      cwd: singleBranchDir,
+    });
+    const remoteHead = execFileSync("git", ["rev-parse", "HEAD"], {
+      cwd: cloneDir,
+    });
     expect(pulledHead.toString()).toBe(remoteHead.toString());
   });
 
@@ -1331,6 +1531,19 @@ const x = 1;
       }
       execFileSync("git", ["push"], { cwd: cloneDir });
     }
+
+    it("compares a feature branch against the remote default when no local default exists", async () => {
+      setupRemoteTrackingMain(repoDir, tempDir, "doras-mono");
+      execFileSync("git", ["checkout", "-b", "feature"], { cwd: repoDir });
+      execFileSync("git", ["branch", "-D", "main"], { cwd: repoDir });
+      commitFile(repoDir, "feature.txt", "feature\n", "feature");
+
+      expect(await getCheckoutStatus(repoDir, { paseoHome })).toMatchObject({
+        baseRef: "main",
+        aheadBehind: { ahead: 1, behind: 0 },
+      });
+      expect((await getCheckoutDiff(repoDir, { mode: "base" })).diff).toContain("feature.txt");
+    });
 
     it("pushes a branch that is ahead to its upstream", async () => {
       const { remoteDir } = setupRemoteTrackingMain(repoDir, tempDir, "doras-mono");
@@ -1352,7 +1565,8 @@ const x = 1;
     });
 
     it("pulls a branch that is behind from its upstream", async () => {
-      const { cloneDir } = setupRemoteTrackingMain(repoDir, tempDir, "doras-mono");
+      const { cloneUpstream } = setupRemoteTrackingMain(repoDir, tempDir, "doras-mono");
+      const cloneDir = cloneUpstream();
       pushRemoteCommits(cloneDir, 2);
       execFileSync("git", ["fetch", "doras-mono"], { cwd: repoDir });
 
@@ -1369,7 +1583,8 @@ const x = 1;
     });
 
     it("pulls and then pushes a branch that is both ahead and behind", async () => {
-      const { remoteDir, cloneDir } = setupRemoteTrackingMain(repoDir, tempDir, "doras-mono");
+      const { remoteDir, cloneUpstream } = setupRemoteTrackingMain(repoDir, tempDir, "doras-mono");
+      const cloneDir = cloneUpstream();
       // Git refuses to pull a diverged branch until it is told how to reconcile it.
       execFileSync("git", ["config", "pull.rebase", "false"], { cwd: repoDir });
       pushRemoteCommits(cloneDir, 2);
@@ -1432,7 +1647,10 @@ const x = 1;
         name: "the branch's pushRemote names a fork",
         config: [["branch.main.pushRemote", "fork"]],
       },
-      { name: "remote.pushDefault names a fork", config: [["remote.pushDefault", "fork"]] },
+      {
+        name: "remote.pushDefault names a fork",
+        config: [["remote.pushDefault", "fork"]],
+      },
       {
         name: "the branch's pushRemote has a push refspec",
         config: [
@@ -1451,10 +1669,16 @@ const x = 1;
           ["remote.fork.fetch", "+refs/heads/*:refs/remotes/upstream/*"],
         ],
       },
-      { name: "push.default is nothing", config: [["push.default", "nothing"]] },
+      {
+        name: "push.default is nothing",
+        config: [["push.default", "nothing"]],
+      },
       // Matching mode sends a branch only when the remote still has it, which the checkout
       // cannot know.
-      { name: "push.default is matching", config: [["push.default", "matching"]] },
+      {
+        name: "push.default is matching",
+        config: [["push.default", "matching"]],
+      },
     ])("does not push when $name", async ({ config }) => {
       const { remoteDir } = setupRemoteTrackingMain(repoDir, tempDir, "upstream");
       const forkDir = join(tempDir, "fork.git");
@@ -1496,7 +1720,9 @@ const x = 1;
         paseoHome,
       });
       const worktreeDir = worktree.worktreePath;
-      execFileSync("git", ["remote", "add", "paseo-pr-7", prRemoteDir], { cwd: worktreeDir });
+      execFileSync("git", ["remote", "add", "paseo-pr-7", prRemoteDir], {
+        cwd: worktreeDir,
+      });
       execFileSync("git", ["config", "branch.contributor/feature.pushRemote", "paseo-pr-7"], {
         cwd: worktreeDir,
       });
@@ -1508,7 +1734,10 @@ const x = 1;
       const status = await getCheckoutStatus(worktreeDir, { paseoHome });
       await pushCurrentBranch(worktreeDir, undefined, { paseoHome });
 
-      expect(status).toMatchObject({ hasRemote: false, pushRemote: "paseo-pr-7" });
+      expect(status).toMatchObject({
+        hasRemote: false,
+        pushRemote: "paseo-pr-7",
+      });
       expect(headOf(prRemoteDir, "refs/heads/feature")).toBe(headOf(worktreeDir));
     });
   });
@@ -1556,7 +1785,9 @@ const x = 1;
       cwd: repoDir,
     });
     commitFile(repoDir, "feature.txt", "feature\n", "feature commit");
-    execFileSync("git", ["remote", "add", "paseo-pr-1285", prRemoteDir], { cwd: repoDir });
+    execFileSync("git", ["remote", "add", "paseo-pr-1285", prRemoteDir], {
+      cwd: repoDir,
+    });
     execFileSync(
       "git",
       ["push", "paseo-pr-1285", "HEAD:refs/heads/open-button-targets-active-file"],
@@ -1597,7 +1828,9 @@ const x = 1;
       cwd: repoDir,
     });
     commitFile(repoDir, "feature.txt", "feature\n", "feature commit");
-    execFileSync("git", ["remote", "add", "paseo-pr-1285", prRemoteDir], { cwd: repoDir });
+    execFileSync("git", ["remote", "add", "paseo-pr-1285", prRemoteDir], {
+      cwd: repoDir,
+    });
     execFileSync(
       "git",
       ["push", "paseo-pr-1285", "HEAD:refs/heads/open-button-targets-active-file"],
@@ -1618,8 +1851,12 @@ const x = 1;
       { cwd: repoDir },
     );
     execFileSync("git", ["clone", prRemoteDir, prCloneDir]);
-    execFileSync("git", ["checkout", "open-button-targets-active-file"], { cwd: prCloneDir });
-    execFileSync("git", ["config", "user.email", "test@test.com"], { cwd: prCloneDir });
+    execFileSync("git", ["checkout", "open-button-targets-active-file"], {
+      cwd: prCloneDir,
+    });
+    execFileSync("git", ["config", "user.email", "test@test.com"], {
+      cwd: prCloneDir,
+    });
     execFileSync("git", ["config", "user.name", "Test"], { cwd: prCloneDir });
     commitFile(prCloneDir, "remote.txt", "remote\n", "remote update");
     execFileSync("git", ["push"], { cwd: prCloneDir });
@@ -1639,7 +1876,9 @@ const x = 1;
     execFileSync("git", ["checkout", "-b", "feature"], { cwd: repoDir });
     commitFile(repoDir, "feature.txt", "feature\n", "feature commit");
     execFileSync("git", ["push", "-u", "origin", "feature"], { cwd: repoDir });
-    execFileSync("git", ["push", "origin", "--delete", "feature"], { cwd: repoDir });
+    execFileSync("git", ["push", "origin", "--delete", "feature"], {
+      cwd: repoDir,
+    });
     execFileSync("git", ["fetch", "--prune", "origin"], { cwd: repoDir });
 
     const status = await getCheckoutStatus(repoDir);
@@ -1664,7 +1903,9 @@ const x = 1;
     execFileSync("git", ["checkout", "-b", "feature"], { cwd: repoDir });
     commitFile(repoDir, "feature.txt", "feature\n", "feature commit");
     execFileSync("git", ["push", "-u", "origin", "feature"], { cwd: repoDir });
-    execFileSync("git", ["push", "origin", "--delete", "feature"], { cwd: repoDir });
+    execFileSync("git", ["push", "origin", "--delete", "feature"], {
+      cwd: repoDir,
+    });
     execFileSync("git", ["fetch", "--prune", "origin"], { cwd: repoDir });
 
     const status = await getCheckoutStatus(repoDir);
@@ -1689,8 +1930,12 @@ const x = 1;
     });
     const worktreeDir = worktree.worktreePath;
     commitFile(worktreeDir, "feature.txt", "feature\n", "feature commit");
-    execFileSync("git", ["push", "-u", "origin", "merged-feature"], { cwd: worktreeDir });
-    execFileSync("git", ["push", "origin", "--delete", "merged-feature"], { cwd: worktreeDir });
+    execFileSync("git", ["push", "-u", "origin", "merged-feature"], {
+      cwd: worktreeDir,
+    });
+    execFileSync("git", ["push", "origin", "--delete", "merged-feature"], {
+      cwd: worktreeDir,
+    });
     execFileSync("git", ["fetch", "--prune", "origin"], { cwd: worktreeDir });
 
     const gone = await getCheckoutStatus(worktreeDir, { paseoHome });
@@ -1703,7 +1948,9 @@ const x = 1;
 
     await pushCurrentBranch(worktreeDir);
 
-    const localHead = execFileSync("git", ["rev-parse", "HEAD"], { cwd: worktreeDir })
+    const localHead = execFileSync("git", ["rev-parse", "HEAD"], {
+      cwd: worktreeDir,
+    })
       .toString()
       .trim();
     const remoteHead = execFileSync("git", [
@@ -1737,7 +1984,9 @@ const x = 1;
       paseoHome,
     });
 
-    const status = await getCheckoutStatus(worktree.worktreePath, { paseoHome });
+    const status = await getCheckoutStatus(worktree.worktreePath, {
+      paseoHome,
+    });
     expect(status).toMatchObject({
       isGit: true,
       isPaseoOwnedWorktree: true,
@@ -1750,7 +1999,9 @@ const x = 1;
   it("does not report local-only no-track worktree commits as ahead of origin", async () => {
     // This case needs a remote base ref, not a second clone or extra base history.
     execFileSync("git", ["remote", "add", "origin", repoDir], { cwd: repoDir });
-    execFileSync("git", ["fetch", "origin", "main:refs/remotes/origin/main"], { cwd: repoDir });
+    execFileSync("git", ["fetch", "origin", "main:refs/remotes/origin/main"], {
+      cwd: repoDir,
+    });
 
     const worktree = await createLegacyWorktreeForTest({
       branchName: "fresh-feature",
@@ -1761,7 +2012,9 @@ const x = 1;
     });
     commitFile(worktree.worktreePath, "feature.txt", "feature\n", "feature commit");
 
-    const status = await getCheckoutStatus(worktree.worktreePath, { paseoHome });
+    const status = await getCheckoutStatus(worktree.worktreePath, {
+      paseoHome,
+    });
     expect(status).toMatchObject({
       isGit: true,
       hasRemote: true,
@@ -1773,7 +2026,8 @@ const x = 1;
   });
 
   it("does not report incoming additions when the base branch is behind its remote", async () => {
-    const { cloneDir } = setupRemoteTrackingMain(repoDir, tempDir);
+    const { cloneUpstream } = setupRemoteTrackingMain(repoDir, tempDir);
+    const cloneDir = cloneUpstream();
     commitFile(cloneDir, "file.txt", "remote one\nremote two\n", "remote update");
     execFileSync("git", ["push"], { cwd: cloneDir });
     execFileSync("git", ["fetch", "origin"], { cwd: repoDir });
@@ -1784,7 +2038,8 @@ const x = 1;
   });
 
   it("does not report incoming deletions when the base branch is behind its remote", async () => {
-    const { cloneDir } = setupRemoteTrackingMain(repoDir, tempDir);
+    const { cloneUpstream } = setupRemoteTrackingMain(repoDir, tempDir);
+    const cloneDir = cloneUpstream();
     commitFile(cloneDir, "file.txt", "", "remote deletion");
     execFileSync("git", ["push"], { cwd: cloneDir });
     execFileSync("git", ["fetch", "origin"], { cwd: repoDir });
@@ -1804,7 +2059,8 @@ const x = 1;
   });
 
   it("uses the merge-base for shortstat when the base branch diverged from its remote", async () => {
-    const { cloneDir } = setupRemoteTrackingMain(repoDir, tempDir);
+    const { cloneUpstream } = setupRemoteTrackingMain(repoDir, tempDir);
+    const cloneDir = cloneUpstream();
     commitFile(cloneDir, "file.txt", "remote one\nremote two\n", "remote update");
     execFileSync("git", ["push"], { cwd: cloneDir });
     execFileSync("git", ["fetch", "origin"], { cwd: repoDir });
@@ -1816,7 +2072,8 @@ const x = 1;
   });
 
   it("keeps base branch divergence pointed at local work when the remote has more commits", async () => {
-    const { cloneDir } = setupRemoteTrackingMain(repoDir, tempDir);
+    const { cloneUpstream } = setupRemoteTrackingMain(repoDir, tempDir);
+    const cloneDir = cloneUpstream();
     commitFile(cloneDir, "remote-one.txt", "remote one\n", "remote update one");
     commitFile(cloneDir, "remote-two.txt", "remote two\n", "remote update two");
     execFileSync("git", ["push"], { cwd: cloneDir });
@@ -1830,7 +2087,8 @@ const x = 1;
 
   it("reports only working tree changes when the base branch is behind", async () => {
     commitFile(repoDir, "tracked.txt", "tracked base\n", "add tracked file");
-    const { cloneDir } = setupRemoteTrackingMain(repoDir, tempDir);
+    const { cloneUpstream } = setupRemoteTrackingMain(repoDir, tempDir);
+    const cloneDir = cloneUpstream();
     commitFile(cloneDir, "incoming.txt", "incoming\n", "remote incoming");
     execFileSync("git", ["push"], { cwd: cloneDir });
     execFileSync("git", ["fetch", "origin"], { cwd: repoDir });
@@ -1842,7 +2100,8 @@ const x = 1;
   });
 
   it("keeps feature shortstat scoped to feature changes when the base remote is ahead", async () => {
-    const { cloneDir } = setupRemoteTrackingMain(repoDir, tempDir);
+    const { cloneUpstream } = setupRemoteTrackingMain(repoDir, tempDir);
+    const cloneDir = cloneUpstream();
     execFileSync("git", ["checkout", "-b", "feature"], { cwd: repoDir });
     commitFile(repoDir, "feature.txt", "feature\n", "feature update");
     execFileSync("git", ["checkout", "main"], { cwd: cloneDir });
@@ -1856,7 +2115,8 @@ const x = 1;
   });
 
   it("does not report incoming base changes when a feature branch has no local work beyond merge-base", async () => {
-    const { cloneDir } = setupRemoteTrackingMain(repoDir, tempDir);
+    const { cloneUpstream } = setupRemoteTrackingMain(repoDir, tempDir);
+    const cloneDir = cloneUpstream();
     execFileSync("git", ["checkout", "-b", "feature"], { cwd: repoDir });
     execFileSync("git", ["checkout", "main"], { cwd: cloneDir });
     commitFile(cloneDir, "incoming.txt", "incoming\n", "remote incoming");
@@ -1915,8 +2175,12 @@ const x = 1;
     execFileSync("git", ["push", "-u", "origin", "feature"], { cwd: repoDir });
     const featureCloneDir = join(tempDir, "feature-clone");
     execFileSync("git", ["clone", join(tempDir, "remote.git"), featureCloneDir]);
-    execFileSync("git", ["config", "user.email", "test@test.com"], { cwd: featureCloneDir });
-    execFileSync("git", ["config", "user.name", "Test"], { cwd: featureCloneDir });
+    execFileSync("git", ["config", "user.email", "test@test.com"], {
+      cwd: featureCloneDir,
+    });
+    execFileSync("git", ["config", "user.name", "Test"], {
+      cwd: featureCloneDir,
+    });
     execFileSync("git", ["checkout", "feature"], { cwd: featureCloneDir });
     commitFile(featureCloneDir, "remote-feature.txt", "remote feature\n", "remote feature update");
     execFileSync("git", ["push"], { cwd: featureCloneDir });
@@ -1929,8 +2193,11 @@ const x = 1;
   });
 
   it("uses the remote-only base branch as the feature shortstat comparison", async () => {
-    const { cloneDir } = setupRemoteTrackingMain(repoDir, tempDir);
-    execFileSync("git", ["remote", "set-head", "origin", "main"], { cwd: repoDir });
+    const { cloneUpstream } = setupRemoteTrackingMain(repoDir, tempDir);
+    const cloneDir = cloneUpstream();
+    execFileSync("git", ["remote", "set-head", "origin", "main"], {
+      cwd: repoDir,
+    });
     execFileSync("git", ["checkout", "-b", "feature"], { cwd: repoDir });
     commitFile(repoDir, "feature.txt", "feature\n", "feature update");
     execFileSync("git", ["branch", "-D", "main"], { cwd: repoDir });
@@ -1965,11 +2232,15 @@ const x = 1;
     const remoteDir = join(tempDir, "remote.git");
     const cloneDir = join(tempDir, "clone");
     execFileSync("git", ["init", "--bare", "-b", "main", remoteDir]);
-    execFileSync("git", ["remote", "add", "origin", remoteDir], { cwd: repoDir });
+    execFileSync("git", ["remote", "add", "origin", remoteDir], {
+      cwd: repoDir,
+    });
     execFileSync("git", ["push", "-u", "origin", "main"], { cwd: repoDir });
 
     execFileSync("git", ["clone", remoteDir, cloneDir]);
-    execFileSync("git", ["config", "user.email", "test@test.com"], { cwd: cloneDir });
+    execFileSync("git", ["config", "user.email", "test@test.com"], {
+      cwd: cloneDir,
+    });
     execFileSync("git", ["config", "user.name", "Test"], { cwd: cloneDir });
     writeFileSync(join(cloneDir, "upstream.txt"), "upstream 1\nupstream 2\n");
     execFileSync("git", ["add", "upstream.txt"], { cwd: cloneDir });
@@ -1979,7 +2250,9 @@ const x = 1;
     execFileSync("git", ["push"], { cwd: cloneDir });
 
     execFileSync("git", ["fetch", "origin"], { cwd: repoDir });
-    execFileSync("git", ["checkout", "-b", "feature", "origin/main"], { cwd: repoDir });
+    execFileSync("git", ["checkout", "-b", "feature", "origin/main"], {
+      cwd: repoDir,
+    });
     writeFileSync(join(repoDir, "feature.txt"), "feature\n");
     execFileSync("git", ["add", "feature.txt"], { cwd: repoDir });
     execFileSync("git", ["-c", "commit.gpgsign=false", "commit", "-m", "feature update"], {
@@ -2002,11 +2275,15 @@ const x = 1;
     const remoteDir = join(tempDir, "remote.git");
     const otherClone = join(tempDir, "other-clone");
     execFileSync("git", ["init", "--bare", "-b", "main", remoteDir]);
-    execFileSync("git", ["remote", "add", "origin", remoteDir], { cwd: repoDir });
+    execFileSync("git", ["remote", "add", "origin", remoteDir], {
+      cwd: repoDir,
+    });
     execFileSync("git", ["push", "-u", "origin", "main"], { cwd: repoDir });
 
     execFileSync("git", ["clone", remoteDir, otherClone]);
-    execFileSync("git", ["config", "user.email", "test@test.com"], { cwd: otherClone });
+    execFileSync("git", ["config", "user.email", "test@test.com"], {
+      cwd: otherClone,
+    });
     execFileSync("git", ["config", "user.name", "Test"], { cwd: otherClone });
     writeFileSync(join(otherClone, "already-on-origin.txt"), "origin\n");
     execFileSync("git", ["add", "already-on-origin.txt"], { cwd: otherClone });
@@ -2021,7 +2298,9 @@ const x = 1;
       cwd: repoDir,
     });
     execFileSync("git", ["fetch", "origin"], { cwd: repoDir });
-    execFileSync("git", ["checkout", "-b", "feature", "origin/main"], { cwd: repoDir });
+    execFileSync("git", ["checkout", "-b", "feature", "origin/main"], {
+      cwd: repoDir,
+    });
 
     const shortstat = await getCheckoutShortstat(repoDir);
     expect(shortstat).toBeNull();
@@ -2040,7 +2319,13 @@ const x = 1;
     {
       contents: "restored\n",
       expectedFiles: [
-        { path: "file.txt", isNew: false, isDeleted: false, additions: 1, deletions: 1 },
+        {
+          path: "file.txt",
+          isNew: false,
+          isDeleted: false,
+          additions: 1,
+          deletions: 1,
+        },
       ],
       patch: "-hello\n+restored\n",
     },
@@ -2078,9 +2363,11 @@ const x = 1;
       expect(result.diff).toContain(patch);
       expect(result.diff.length === 0).toBe(expectedFiles.length === 0);
       expect(readFileSync(join(repoDir, indexPath))).toEqual(beforeIndex);
-      expect(execFileSync("git", ["status", "--porcelain=v1", "-z"], { cwd: repoDir })).toEqual(
-        beforeStatus,
-      );
+      expect(
+        execFileSync("git", ["status", "--porcelain=v1", "-z"], {
+          cwd: repoDir,
+        }),
+      ).toEqual(beforeStatus);
       expect(readFileSync(join(repoDir, "file.txt"), "utf8")).toBe(contents);
       expect((await getCheckoutDiff(repoDir, { mode: "base", baseRef: "main" })).diff).toContain(
         "deleted file mode",
@@ -2100,15 +2387,25 @@ const x = 1;
     });
     writeFileSync(join(repoDir, "file.txt"), "working\n");
     writeFileSync(join(repoDir, "new.txt"), "untracked\n");
-    const compare = { mode: "all", baseRef: "main", includeStructured: true } as const;
+    const compare = {
+      mode: "all",
+      baseRef: "main",
+      includeStructured: true,
+    } as const;
     const before = await getCheckoutDiff(repoDir, compare);
     expect(before.structured?.map((file) => file.path)).toEqual(["file.txt", "new.txt"]);
     expect(before.diff).toContain("-hello\n+working\n");
     expect(before.diff).not.toContain("committed");
     expect(before.diff).toContain("+untracked");
-    const committed = await getCheckoutDiff(repoDir, { ...compare, mode: "base" });
+    const committed = await getCheckoutDiff(repoDir, {
+      ...compare,
+      mode: "base",
+    });
     expect(committed.diff).toContain("-hello\n+committed\n");
-    const uncommitted = await getCheckoutDiff(repoDir, { ...compare, mode: "uncommitted" });
+    const uncommitted = await getCheckoutDiff(repoDir, {
+      ...compare,
+      mode: "uncommitted",
+    });
     expect(uncommitted.diff).toContain("-committed\n+working\n");
     execFileSync("git", ["add", "."], { cwd: repoDir });
     execFileSync("git", ["-c", "commit.gpgsign=false", "commit", "-m", "working"], {
@@ -2132,7 +2429,10 @@ const x = 1;
     const shortstat = await getCheckoutShortstat(repoDir);
     expect(shortstat).toEqual({ additions: 1, deletions: 0 });
 
-    const diff = await getCheckoutDiff(repoDir, { mode: "base", baseRef: "main" });
+    const diff = await getCheckoutDiff(repoDir, {
+      mode: "base",
+      baseRef: "main",
+    });
     expect(diff.diff).toContain("local-feature.txt");
   });
 
@@ -2140,11 +2440,15 @@ const x = 1;
     const remoteDir = join(tempDir, "remote.git");
     const otherClone = join(tempDir, "other-clone");
     execFileSync("git", ["init", "--bare", "-b", "main", remoteDir]);
-    execFileSync("git", ["remote", "add", "origin", remoteDir], { cwd: repoDir });
+    execFileSync("git", ["remote", "add", "origin", remoteDir], {
+      cwd: repoDir,
+    });
     execFileSync("git", ["push", "-u", "origin", "main"], { cwd: repoDir });
 
     execFileSync("git", ["clone", remoteDir, otherClone]);
-    execFileSync("git", ["config", "user.email", "test@test.com"], { cwd: otherClone });
+    execFileSync("git", ["config", "user.email", "test@test.com"], {
+      cwd: otherClone,
+    });
     execFileSync("git", ["config", "user.name", "Test"], { cwd: otherClone });
     writeFileSync(join(otherClone, "origin-base.txt"), "origin\n");
     execFileSync("git", ["add", "origin-base.txt"], { cwd: otherClone });
@@ -2159,16 +2463,23 @@ const x = 1;
       cwd: repoDir,
     });
     execFileSync("git", ["fetch", "origin"], { cwd: repoDir });
-    execFileSync("git", ["checkout", "-b", "feature", "origin/main"], { cwd: repoDir });
+    execFileSync("git", ["checkout", "-b", "feature", "origin/main"], {
+      cwd: repoDir,
+    });
 
-    const diff = await getCheckoutDiff(repoDir, { mode: "base", baseRef: "origin/main" });
+    const diff = await getCheckoutDiff(repoDir, {
+      mode: "base",
+      baseRef: "origin/main",
+    });
     expect(diff.diff).toBe("");
   });
 
   it("shows feature commits when the local and origin base branches are up to date", async () => {
     const remoteDir = join(tempDir, "remote.git");
     execFileSync("git", ["init", "--bare", "-b", "main", remoteDir]);
-    execFileSync("git", ["remote", "add", "origin", remoteDir], { cwd: repoDir });
+    execFileSync("git", ["remote", "add", "origin", remoteDir], {
+      cwd: repoDir,
+    });
     execFileSync("git", ["push", "-u", "origin", "main"], { cwd: repoDir });
     execFileSync("git", ["fetch", "origin"], { cwd: repoDir });
 
@@ -2182,7 +2493,10 @@ const x = 1;
     const shortstat = await getCheckoutShortstat(repoDir);
     expect(shortstat).toEqual({ additions: 1, deletions: 0 });
 
-    const diff = await getCheckoutDiff(repoDir, { mode: "base", baseRef: "main" });
+    const diff = await getCheckoutDiff(repoDir, {
+      mode: "base",
+      baseRef: "main",
+    });
     expect(diff.diff).toContain("feature.txt");
   });
 
@@ -2243,7 +2557,9 @@ const x = 1;
 
     await commitAll(repoDir, message);
 
-    const logMessage = execFileSync("git", ["log", "-1", "--pretty=%B"], { cwd: repoDir })
+    const logMessage = execFileSync("git", ["log", "-1", "--pretty=%B"], {
+      cwd: repoDir,
+    })
       .toString()
       .trim();
     expect(logMessage).toBe(message);
@@ -2268,7 +2584,10 @@ const x = 1;
       cwd: repoDir,
     });
 
-    const diff = await getCheckoutDiff(repoDir, { mode: "base", baseRef: "main" });
+    const diff = await getCheckoutDiff(repoDir, {
+      mode: "base",
+      baseRef: "main",
+    });
     expect(diff.diff).toContain("feature.txt");
     expect(diff.diff).not.toContain("base-only.txt");
   });
@@ -2277,7 +2596,10 @@ const x = 1;
     const large = Array.from({ length: 200_000 }, (_, i) => `line ${i}`).join("\n") + "\n";
     writeFileSync(join(repoDir, "file.txt"), large);
 
-    const diff = await getCheckoutDiff(repoDir, { mode: "uncommitted", includeStructured: true });
+    const diff = await getCheckoutDiff(repoDir, {
+      mode: "uncommitted",
+      includeStructured: true,
+    });
     expect(diff.structured?.some((f) => f.path === "file.txt" && f.status === "too_large")).toBe(
       true,
     );
@@ -2310,7 +2632,10 @@ const x = 1;
 
     writeFileSync(join(repoDir, "generated.js"), `const data = "${"x".repeat(1_100_000)}";\n`);
 
-    const diff = await getCheckoutDiff(repoDir, { mode: "uncommitted", includeStructured: true });
+    const diff = await getCheckoutDiff(repoDir, {
+      mode: "uncommitted",
+      includeStructured: true,
+    });
     const entry = diff.structured?.find((file) => file.path === "generated.js");
 
     expect(entry).toBeTruthy();
@@ -2334,7 +2659,10 @@ const x = 1;
     writeFileSync(join(repoDir, "small.ts"), `export const value = "new";\n`);
 
     startGitCommandMetrics();
-    const diff = await getCheckoutDiff(repoDir, { mode: "uncommitted", includeStructured: true });
+    const diff = await getCheckoutDiff(repoDir, {
+      mode: "uncommitted",
+      includeStructured: true,
+    });
     const metrics = stopGitCommandMetrics();
     const commands = metrics.commands.map((command) => command.args.join(" "));
 
@@ -2374,7 +2702,10 @@ const x = 1;
       writeFileSync(join(repoDir, `budget-${i}.txt`), `${largeLine}-${i}\n`);
     }
 
-    const diff = await getCheckoutDiff(repoDir, { mode: "uncommitted", includeStructured: true });
+    const diff = await getCheckoutDiff(repoDir, {
+      mode: "uncommitted",
+      includeStructured: true,
+    });
 
     expect(
       diff.structured?.map((file) => ({
@@ -2455,7 +2786,9 @@ const x = 1;
     });
 
     startGitCommandMetrics();
-    const facts = await getCheckoutSnapshotFacts(result.worktreePath, { paseoHome });
+    const facts = await getCheckoutSnapshotFacts(result.worktreePath, {
+      paseoHome,
+    });
     const metrics = stopGitCommandMetrics();
     const commonDirCommands = metrics.commands.filter(
       (command) => command.args.join(" ") === "rev-parse --git-common-dir",
@@ -2489,7 +2822,9 @@ const x = 1;
 
     await commitAll(result.worktreePath, "worktree update");
 
-    const cleanStatus = await getCheckoutStatus(result.worktreePath, { paseoHome });
+    const cleanStatus = await getCheckoutStatus(result.worktreePath, {
+      paseoHome,
+    });
     expect(cleanStatus.isDirty).toBe(false);
     const message = execFileSync("git", ["log", "-1", "--pretty=%B"], {
       cwd: result.worktreePath,
@@ -2524,8 +2859,12 @@ const x = 1;
 
     const mainCheckoutDir = join(tempDir, "main-checkout");
     execFileSync("git", ["-C", bareRepoDir, "worktree", "add", mainCheckoutDir, "main"]);
-    execFileSync("git", ["config", "user.email", "test@test.com"], { cwd: mainCheckoutDir });
-    execFileSync("git", ["config", "user.name", "Test"], { cwd: mainCheckoutDir });
+    execFileSync("git", ["config", "user.email", "test@test.com"], {
+      cwd: mainCheckoutDir,
+    });
+    execFileSync("git", ["config", "user.name", "Test"], {
+      cwd: mainCheckoutDir,
+    });
 
     const worktree = await createLegacyWorktreeForTest({
       branchName: "feature",
@@ -2535,7 +2874,9 @@ const x = 1;
       paseoHome,
     });
 
-    const status = await getCheckoutStatus(worktree.worktreePath, { paseoHome });
+    const status = await getCheckoutStatus(worktree.worktreePath, {
+      paseoHome,
+    });
     expect(status.isGit).toBe(true);
     expect(status.isPaseoOwnedWorktree).toBe(true);
     expect(realpathSync.native(status.mainRepoRoot ?? "")).toBe(
@@ -2558,7 +2899,12 @@ const x = 1;
   });
 
   it("rejects merging a branch into its own same-named remote base", async () => {
-    execFileSync("git", ["update-ref", "refs/remotes/origin/main", "HEAD"], { cwd: repoDir });
+    execFileSync("git", ["remote", "add", "origin", "https://example.invalid/repo.git"], {
+      cwd: repoDir,
+    });
+    execFileSync("git", ["update-ref", "refs/remotes/origin/main", "HEAD"], {
+      cwd: repoDir,
+    });
     await expect(mergeToBase(repoDir, { baseRef: "refs/remotes/origin/main" })).rejects.toThrow(
       "Cannot merge a branch into itself",
     );
@@ -2574,12 +2920,16 @@ const x = 1;
     });
 
     writeFileSync(join(worktree.worktreePath, "merge.txt"), "feature\n");
-    execFileSync("git", ["checkout", "-b", "feature"], { cwd: worktree.worktreePath });
+    execFileSync("git", ["checkout", "-b", "feature"], {
+      cwd: worktree.worktreePath,
+    });
     execFileSync("git", ["add", "merge.txt"], { cwd: worktree.worktreePath });
     execFileSync("git", ["-c", "commit.gpgsign=false", "commit", "-m", "feature commit"], {
       cwd: worktree.worktreePath,
     });
-    const featureCommit = execFileSync("git", ["rev-parse", "HEAD"], { cwd: worktree.worktreePath })
+    const featureCommit = execFileSync("git", ["rev-parse", "HEAD"], {
+      cwd: worktree.worktreePath,
+    })
       .toString()
       .trim();
 
@@ -2595,7 +2945,9 @@ const x = 1;
     );
     expect(baseContainsFeature).toBeDefined();
 
-    const statusAfterMerge = await getCheckoutStatus(worktree.worktreePath, { paseoHome });
+    const statusAfterMerge = await getCheckoutStatus(worktree.worktreePath, {
+      paseoHome,
+    });
     expect(statusAfterMerge.isGit).toBe(true);
     if (statusAfterMerge.isGit) {
       expect(statusAfterMerge.aheadBehind?.ahead ?? 0).toBe(0);
@@ -2619,7 +2971,9 @@ const x = 1;
     execFileSync("git", ["checkout", "main"], { cwd: repoDir });
 
     const baseWorktreePath = join(tempDir, "base-worktree");
-    execFileSync("git", ["worktree", "add", baseWorktreePath, "develop"], { cwd: repoDir });
+    execFileSync("git", ["worktree", "add", baseWorktreePath, "develop"], {
+      cwd: repoDir,
+    });
 
     const featureWorktree = await createLegacyWorktreeForTest({
       branchName: "feature",
@@ -2630,7 +2984,9 @@ const x = 1;
     });
 
     writeFileSync(join(featureWorktree.worktreePath, "feature.txt"), "feature\n");
-    execFileSync("git", ["add", "feature.txt"], { cwd: featureWorktree.worktreePath });
+    execFileSync("git", ["add", "feature.txt"], {
+      cwd: featureWorktree.worktreePath,
+    });
     execFileSync("git", ["-c", "commit.gpgsign=false", "commit", "-m", "feature commit"], {
       cwd: featureWorktree.worktreePath,
     });
@@ -2644,20 +3000,26 @@ const x = 1;
   it("merges from the most-ahead base ref (origin/main when it is ahead)", async () => {
     const remoteDir = join(tempDir, "remote.git");
     execFileSync("git", ["init", "--bare", "-b", "main", remoteDir]);
-    execFileSync("git", ["remote", "add", "origin", remoteDir], { cwd: repoDir });
+    execFileSync("git", ["remote", "add", "origin", remoteDir], {
+      cwd: repoDir,
+    });
     execFileSync("git", ["push", "-u", "origin", "main"], { cwd: repoDir });
 
     // Advance origin/main without advancing local main.
     const otherClone = join(tempDir, "other-clone");
     execFileSync("git", ["clone", remoteDir, otherClone]);
-    execFileSync("git", ["config", "user.email", "test@test.com"], { cwd: otherClone });
+    execFileSync("git", ["config", "user.email", "test@test.com"], {
+      cwd: otherClone,
+    });
     execFileSync("git", ["config", "user.name", "Test"], { cwd: otherClone });
     writeFileSync(join(otherClone, "remote-only.txt"), "remote\n");
     execFileSync("git", ["add", "remote-only.txt"], { cwd: otherClone });
     execFileSync("git", ["-c", "commit.gpgsign=false", "commit", "-m", "remote only"], {
       cwd: otherClone,
     });
-    const remoteOnlyCommit = execFileSync("git", ["rev-parse", "HEAD"], { cwd: otherClone })
+    const remoteOnlyCommit = execFileSync("git", ["rev-parse", "HEAD"], {
+      cwd: otherClone,
+    })
       .toString()
       .trim();
     execFileSync("git", ["push"], { cwd: otherClone });
@@ -2680,7 +3042,9 @@ const x = 1;
   it("merges from the most-ahead base ref (local main when it is ahead)", async () => {
     const remoteDir = join(tempDir, "remote.git");
     execFileSync("git", ["init", "--bare", "-b", "main", remoteDir]);
-    execFileSync("git", ["remote", "add", "origin", remoteDir], { cwd: repoDir });
+    execFileSync("git", ["remote", "add", "origin", remoteDir], {
+      cwd: repoDir,
+    });
     execFileSync("git", ["push", "-u", "origin", "main"], { cwd: repoDir });
 
     // Advance local main without pushing.
@@ -2689,11 +3053,15 @@ const x = 1;
     execFileSync("git", ["-c", "commit.gpgsign=false", "commit", "-m", "local only"], {
       cwd: repoDir,
     });
-    const localOnlyCommit = execFileSync("git", ["rev-parse", "HEAD"], { cwd: repoDir })
+    const localOnlyCommit = execFileSync("git", ["rev-parse", "HEAD"], {
+      cwd: repoDir,
+    })
       .toString()
       .trim();
 
-    execFileSync("git", ["checkout", "-b", "feature", `${localOnlyCommit}~1`], { cwd: repoDir });
+    execFileSync("git", ["checkout", "-b", "feature", `${localOnlyCommit}~1`], {
+      cwd: repoDir,
+    });
     writeFileSync(join(repoDir, "feature.txt"), "feature\n");
     execFileSync("git", ["add", "feature.txt"], { cwd: repoDir });
     execFileSync("git", ["-c", "commit.gpgsign=false", "commit", "-m", "feature commit"], {
@@ -2734,38 +3102,50 @@ const x = 1;
       mergeFromBase(repoDir, { baseRef: "main", requireCleanTarget: true }),
     ).rejects.toBeInstanceOf(MergeFromBaseConflictError);
 
-    const porcelain = execFileSync("git", ["status", "--porcelain"], { cwd: repoDir })
+    const porcelain = execFileSync("git", ["status", "--porcelain"], {
+      cwd: repoDir,
+    })
       .toString()
       .trim();
     expect(porcelain).toBe("");
     expect(() =>
-      execFileSync("git", ["rev-parse", "-q", "--verify", "MERGE_HEAD"], { cwd: repoDir }),
+      execFileSync("git", ["rev-parse", "-q", "--verify", "MERGE_HEAD"], {
+        cwd: repoDir,
+      }),
     ).toThrow();
   });
 
   it("pulls the current branch from origin", async () => {
     const remoteDir = join(tempDir, "remote.git");
     execFileSync("git", ["init", "--bare", "-b", "main", remoteDir]);
-    execFileSync("git", ["remote", "add", "origin", remoteDir], { cwd: repoDir });
+    execFileSync("git", ["remote", "add", "origin", remoteDir], {
+      cwd: repoDir,
+    });
     execFileSync("git", ["push", "-u", "origin", "main"], { cwd: repoDir });
 
     const otherClone = join(tempDir, "other-clone");
     execFileSync("git", ["clone", remoteDir, otherClone]);
-    execFileSync("git", ["config", "user.email", "test@test.com"], { cwd: otherClone });
+    execFileSync("git", ["config", "user.email", "test@test.com"], {
+      cwd: otherClone,
+    });
     execFileSync("git", ["config", "user.name", "Test"], { cwd: otherClone });
     writeFileSync(join(otherClone, "pulled.txt"), "remote\n");
     execFileSync("git", ["add", "pulled.txt"], { cwd: otherClone });
     execFileSync("git", ["-c", "commit.gpgsign=false", "commit", "-m", "remote pull commit"], {
       cwd: otherClone,
     });
-    const remoteCommit = execFileSync("git", ["rev-parse", "HEAD"], { cwd: otherClone })
+    const remoteCommit = execFileSync("git", ["rev-parse", "HEAD"], {
+      cwd: otherClone,
+    })
       .toString()
       .trim();
     execFileSync("git", ["push"], { cwd: otherClone });
 
     await pullCurrentBranch(repoDir);
 
-    execFileSync("git", ["merge-base", "--is-ancestor", remoteCommit, "HEAD"], { cwd: repoDir });
+    execFileSync("git", ["merge-base", "--is-ancestor", remoteCommit, "HEAD"], {
+      cwd: repoDir,
+    });
     expect(readFileSync(join(repoDir, "pulled.txt"), "utf8").replace(/\r\n/g, "\n")).toBe(
       "remote\n",
     );
@@ -2774,7 +3154,9 @@ const x = 1;
   it("invalidates GitHub cache after successful local git mutation paths", async () => {
     const remoteDir = join(tempDir, "remote.git");
     execFileSync("git", ["init", "--bare", "-b", "main", remoteDir]);
-    execFileSync("git", ["remote", "add", "origin", remoteDir], { cwd: repoDir });
+    execFileSync("git", ["remote", "add", "origin", remoteDir], {
+      cwd: repoDir,
+    });
     execFileSync("git", ["push", "-u", "origin", "main"], { cwd: repoDir });
 
     const invalidatedCwds: string[] = [];
@@ -2791,7 +3173,9 @@ const x = 1;
   it("aborts pull on merge conflicts and leaves no merge in progress", async () => {
     const remoteDir = join(tempDir, "remote.git");
     execFileSync("git", ["init", "--bare", "-b", "main", remoteDir]);
-    execFileSync("git", ["remote", "add", "origin", remoteDir], { cwd: repoDir });
+    execFileSync("git", ["remote", "add", "origin", remoteDir], {
+      cwd: repoDir,
+    });
     execFileSync("git", ["push", "-u", "origin", "main"], { cwd: repoDir });
 
     writeFileSync(join(repoDir, "conflict.txt"), "local\n");
@@ -2802,7 +3186,9 @@ const x = 1;
 
     const otherClone = join(tempDir, "other-clone");
     execFileSync("git", ["clone", remoteDir, otherClone]);
-    execFileSync("git", ["config", "user.email", "test@test.com"], { cwd: otherClone });
+    execFileSync("git", ["config", "user.email", "test@test.com"], {
+      cwd: otherClone,
+    });
     execFileSync("git", ["config", "user.name", "Test"], { cwd: otherClone });
     writeFileSync(join(otherClone, "conflict.txt"), "remote\n");
     execFileSync("git", ["add", "conflict.txt"], { cwd: otherClone });
@@ -2813,19 +3199,25 @@ const x = 1;
 
     await expect(pullCurrentBranch(repoDir)).rejects.toBeInstanceOf(Error);
 
-    const porcelain = execFileSync("git", ["status", "--porcelain"], { cwd: repoDir })
+    const porcelain = execFileSync("git", ["status", "--porcelain"], {
+      cwd: repoDir,
+    })
       .toString()
       .trim();
     expect(porcelain).toBe("");
     expect(() =>
-      execFileSync("git", ["rev-parse", "-q", "--verify", "MERGE_HEAD"], { cwd: repoDir }),
+      execFileSync("git", ["rev-parse", "-q", "--verify", "MERGE_HEAD"], {
+        cwd: repoDir,
+      }),
     ).toThrow();
   });
 
   it("aborts pull on rebase conflicts and leaves no rebase in progress", async () => {
     const remoteDir = join(tempDir, "remote.git");
     execFileSync("git", ["init", "--bare", "-b", "main", remoteDir]);
-    execFileSync("git", ["remote", "add", "origin", remoteDir], { cwd: repoDir });
+    execFileSync("git", ["remote", "add", "origin", remoteDir], {
+      cwd: repoDir,
+    });
     execFileSync("git", ["push", "-u", "origin", "main"], { cwd: repoDir });
     execFileSync("git", ["config", "pull.rebase", "true"], { cwd: repoDir });
 
@@ -2841,7 +3233,9 @@ const x = 1;
 
     const otherClone = join(tempDir, "other-clone");
     execFileSync("git", ["clone", remoteDir, otherClone]);
-    execFileSync("git", ["config", "user.email", "test@test.com"], { cwd: otherClone });
+    execFileSync("git", ["config", "user.email", "test@test.com"], {
+      cwd: otherClone,
+    });
     execFileSync("git", ["config", "user.name", "Test"], { cwd: otherClone });
     writeFileSync(join(otherClone, "conflict.txt"), "remote\n");
     execFileSync("git", ["add", "conflict.txt"], { cwd: otherClone });
@@ -2856,10 +3250,14 @@ const x = 1;
 
     await expect(pullCurrentBranch(repoDir)).rejects.toBeInstanceOf(Error);
 
-    const gitDir = execFileSync("git", ["rev-parse", "--absolute-git-dir"], { cwd: repoDir })
+    const gitDir = execFileSync("git", ["rev-parse", "--absolute-git-dir"], {
+      cwd: repoDir,
+    })
       .toString()
       .trim();
-    const porcelain = execFileSync("git", ["status", "--porcelain"], { cwd: repoDir })
+    const porcelain = execFileSync("git", ["status", "--porcelain"], {
+      cwd: repoDir,
+    })
       .toString()
       .trim();
     expect(porcelain).toBe("");
@@ -2870,7 +3268,9 @@ const x = 1;
   it("pushes the current branch to origin", async () => {
     const remoteDir = join(tempDir, "remote.git");
     execFileSync("git", ["init", "--bare", "-b", "main", remoteDir]);
-    execFileSync("git", ["remote", "add", "origin", remoteDir], { cwd: repoDir });
+    execFileSync("git", ["remote", "add", "origin", remoteDir], {
+      cwd: repoDir,
+    });
     execFileSync("git", ["push", "-u", "origin", "main"], { cwd: repoDir });
 
     execFileSync("git", ["checkout", "-b", "feature"], { cwd: repoDir });
@@ -2898,9 +3298,15 @@ const x = 1;
     const prRemoteDir = join(tempDir, "pr-remote.git");
     execFileSync("git", ["clone", "--bare", repoDir, originDir]);
     execFileSync("git", ["clone", "--bare", repoDir, prRemoteDir]);
-    execFileSync("git", ["remote", "add", "origin", originDir], { cwd: repoDir });
-    execFileSync("git", ["remote", "add", "paseo-pr-526", prRemoteDir], { cwd: repoDir });
-    execFileSync("git", ["checkout", "-b", "therainisme/main"], { cwd: repoDir });
+    execFileSync("git", ["remote", "add", "origin", originDir], {
+      cwd: repoDir,
+    });
+    execFileSync("git", ["remote", "add", "paseo-pr-526", prRemoteDir], {
+      cwd: repoDir,
+    });
+    execFileSync("git", ["checkout", "-b", "therainisme/main"], {
+      cwd: repoDir,
+    });
     execFileSync("git", ["fetch", "paseo-pr-526", "main"], { cwd: repoDir });
     execFileSync("git", ["config", "branch.therainisme/main.remote", "paseo-pr-526"], {
       cwd: repoDir,
@@ -2913,7 +3319,9 @@ const x = 1;
     execFileSync("git", ["-c", "commit.gpgsign=false", "commit", "-m", "fork pr edit"], {
       cwd: repoDir,
     });
-    const localHead = execFileSync("git", ["rev-parse", "HEAD"], { cwd: repoDir })
+    const localHead = execFileSync("git", ["rev-parse", "HEAD"], {
+      cwd: repoDir,
+    })
       .toString()
       .trim();
 
@@ -2943,9 +3351,15 @@ const x = 1;
     const prRemoteDir = join(tempDir, "pr-remote.git");
     execFileSync("git", ["clone", "--bare", repoDir, originDir]);
     execFileSync("git", ["clone", "--bare", repoDir, prRemoteDir]);
-    execFileSync("git", ["remote", "add", "origin", originDir], { cwd: repoDir });
-    execFileSync("git", ["remote", "add", "paseo-pr-526", prRemoteDir], { cwd: repoDir });
-    execFileSync("git", ["checkout", "-b", "therainisme/main"], { cwd: repoDir });
+    execFileSync("git", ["remote", "add", "origin", originDir], {
+      cwd: repoDir,
+    });
+    execFileSync("git", ["remote", "add", "paseo-pr-526", prRemoteDir], {
+      cwd: repoDir,
+    });
+    execFileSync("git", ["checkout", "-b", "therainisme/main"], {
+      cwd: repoDir,
+    });
     execFileSync("git", ["config", "branch.therainisme/main.pushRemote", "paseo-pr-526"], {
       cwd: repoDir,
     });
@@ -2957,7 +3371,9 @@ const x = 1;
     execFileSync("git", ["-c", "commit.gpgsign=false", "commit", "-m", "fork pr edit"], {
       cwd: repoDir,
     });
-    const localHead = execFileSync("git", ["rev-parse", "HEAD"], { cwd: repoDir })
+    const localHead = execFileSync("git", ["rev-parse", "HEAD"], {
+      cwd: repoDir,
+    })
       .toString()
       .trim();
     const upstreamBeforePush = getBranchUpstream(repoDir);
@@ -2991,17 +3407,24 @@ const x = 1;
     expect(prRemoteMain).toBe(localHead);
     expect(getBranchUpstream(repoDir)).toBe("paseo-pr-526/main");
     expect(trackedPrRemoteHead).toBe(localHead);
-    expect(afterPushStatus).toMatchObject({ aheadOfOrigin: 0, behindOfOrigin: 0 });
+    expect(afterPushStatus).toMatchObject({
+      aheadOfOrigin: 0,
+      behindOfOrigin: 0,
+    });
     expect(originBranch.status).toBe(1);
   });
 
   it("refreshes the tracked ref after pushing through a configured push remote", async () => {
     const originDir = join(tempDir, "origin.git");
     execFileSync("git", ["clone", "--bare", repoDir, originDir]);
-    execFileSync("git", ["remote", "add", "origin", originDir], { cwd: repoDir });
+    execFileSync("git", ["remote", "add", "origin", originDir], {
+      cwd: repoDir,
+    });
     execFileSync("git", ["checkout", "-b", "feature"], { cwd: repoDir });
     execFileSync("git", ["push", "-u", "origin", "feature"], { cwd: repoDir });
-    execFileSync("git", ["remote", "add", "paseo-pr-1790", originDir], { cwd: repoDir });
+    execFileSync("git", ["remote", "add", "paseo-pr-1790", originDir], {
+      cwd: repoDir,
+    });
     execFileSync("git", ["config", "branch.feature.pushRemote", "paseo-pr-1790"], {
       cwd: repoDir,
     });
@@ -3013,7 +3436,9 @@ const x = 1;
     execFileSync("git", ["-c", "commit.gpgsign=false", "commit", "-m", "feature edit"], {
       cwd: repoDir,
     });
-    const localHead = execFileSync("git", ["rev-parse", "HEAD"], { cwd: repoDir })
+    const localHead = execFileSync("git", ["rev-parse", "HEAD"], {
+      cwd: repoDir,
+    })
       .toString()
       .trim();
 
@@ -3026,9 +3451,15 @@ const x = 1;
       .toString()
       .trim();
     const afterPushStatus = await getCheckoutStatus(repoDir);
-    expect(beforePushStatus).toMatchObject({ aheadOfOrigin: 1, behindOfOrigin: 0 });
+    expect(beforePushStatus).toMatchObject({
+      aheadOfOrigin: 1,
+      behindOfOrigin: 0,
+    });
     expect(trackedOriginHead).toBe(localHead);
-    expect(afterPushStatus).toMatchObject({ aheadOfOrigin: 0, behindOfOrigin: 0 });
+    expect(afterPushStatus).toMatchObject({
+      aheadOfOrigin: 0,
+      behindOfOrigin: 0,
+    });
   });
 
   it("pushes ordinary branches to their configured upstream", async () => {
@@ -3036,18 +3467,28 @@ const x = 1;
     const upstreamDir = join(tempDir, "upstream.git");
     execFileSync("git", ["clone", "--bare", repoDir, originDir]);
     execFileSync("git", ["clone", "--bare", repoDir, upstreamDir]);
-    execFileSync("git", ["remote", "add", "origin", originDir], { cwd: repoDir });
-    execFileSync("git", ["remote", "add", "upstream", upstreamDir], { cwd: repoDir });
+    execFileSync("git", ["remote", "add", "origin", originDir], {
+      cwd: repoDir,
+    });
+    execFileSync("git", ["remote", "add", "upstream", upstreamDir], {
+      cwd: repoDir,
+    });
     execFileSync("git", ["fetch", "upstream", "main"], { cwd: repoDir });
     execFileSync("git", ["checkout", "-b", "contrib"], { cwd: repoDir });
-    execFileSync("git", ["config", "branch.contrib.remote", "upstream"], { cwd: repoDir });
-    execFileSync("git", ["config", "branch.contrib.merge", "refs/heads/main"], { cwd: repoDir });
+    execFileSync("git", ["config", "branch.contrib.remote", "upstream"], {
+      cwd: repoDir,
+    });
+    execFileSync("git", ["config", "branch.contrib.merge", "refs/heads/main"], {
+      cwd: repoDir,
+    });
     writeFileSync(join(repoDir, "contrib.txt"), "contrib edit\n");
     execFileSync("git", ["add", "contrib.txt"], { cwd: repoDir });
     execFileSync("git", ["-c", "commit.gpgsign=false", "commit", "-m", "contrib edit"], {
       cwd: repoDir,
     });
-    const localHead = execFileSync("git", ["rev-parse", "HEAD"], { cwd: repoDir })
+    const localHead = execFileSync("git", ["rev-parse", "HEAD"], {
+      cwd: repoDir,
+    })
       .toString()
       .trim();
 
@@ -3073,10 +3514,14 @@ const x = 1;
   it("lists merged local and remote branch suggestions with provenance", async () => {
     const remoteDir = join(tempDir, "remote.git");
     execFileSync("git", ["init", "--bare", "-b", "main", remoteDir]);
-    execFileSync("git", ["remote", "add", "origin", remoteDir], { cwd: repoDir });
+    execFileSync("git", ["remote", "add", "origin", remoteDir], {
+      cwd: repoDir,
+    });
     execFileSync("git", ["push", "-u", "origin", "main"], { cwd: repoDir });
 
-    execFileSync("git", ["checkout", "-b", "feature/local-only"], { cwd: repoDir });
+    execFileSync("git", ["checkout", "-b", "feature/local-only"], {
+      cwd: repoDir,
+    });
     execFileSync("git", ["checkout", "main"], { cwd: repoDir });
     execFileSync("git", ["checkout", "-b", "feature/shared"], { cwd: repoDir });
     writeFileSync(join(repoDir, "shared.txt"), "shared\n");
@@ -3084,20 +3529,28 @@ const x = 1;
     execFileSync("git", ["-c", "commit.gpgsign=false", "commit", "-m", "shared branch"], {
       cwd: repoDir,
     });
-    execFileSync("git", ["push", "-u", "origin", "feature/shared"], { cwd: repoDir });
+    execFileSync("git", ["push", "-u", "origin", "feature/shared"], {
+      cwd: repoDir,
+    });
     execFileSync("git", ["checkout", "main"], { cwd: repoDir });
 
     const otherClone = join(tempDir, "other-clone");
     execFileSync("git", ["clone", remoteDir, otherClone]);
-    execFileSync("git", ["config", "user.email", "test@test.com"], { cwd: otherClone });
+    execFileSync("git", ["config", "user.email", "test@test.com"], {
+      cwd: otherClone,
+    });
     execFileSync("git", ["config", "user.name", "Test"], { cwd: otherClone });
-    execFileSync("git", ["checkout", "-b", "feature/remote-only"], { cwd: otherClone });
+    execFileSync("git", ["checkout", "-b", "feature/remote-only"], {
+      cwd: otherClone,
+    });
     writeFileSync(join(otherClone, "remote-only.txt"), "remote-only\n");
     execFileSync("git", ["add", "remote-only.txt"], { cwd: otherClone });
     execFileSync("git", ["-c", "commit.gpgsign=false", "commit", "-m", "remote only branch"], {
       cwd: otherClone,
     });
-    execFileSync("git", ["push", "-u", "origin", "feature/remote-only"], { cwd: otherClone });
+    execFileSync("git", ["push", "-u", "origin", "feature/remote-only"], {
+      cwd: otherClone,
+    });
     execFileSync("git", ["fetch", "origin"], { cwd: repoDir });
 
     const branches = await listBranchSuggestions(repoDir, { limit: 50 });
@@ -3132,14 +3585,20 @@ const x = 1;
       localBehind: 0,
     });
     await expect(listBranchSuggestions(repoDir, { query: "origin/main" })).resolves.toEqual([
-      expect.objectContaining({ name: "main", hasLocal: true, hasRemote: true }),
+      expect.objectContaining({
+        name: "main",
+        hasLocal: true,
+        hasRemote: true,
+      }),
     ]);
   });
 
   it("reports local and origin divergence for branch suggestions", async () => {
     const remoteDir = join(tempDir, "remote.git");
     execFileSync("git", ["init", "--bare", "-b", "main", remoteDir]);
-    execFileSync("git", ["remote", "add", "origin", remoteDir], { cwd: repoDir });
+    execFileSync("git", ["remote", "add", "origin", remoteDir], {
+      cwd: repoDir,
+    });
     execFileSync("git", ["push", "-u", "origin", "main"], { cwd: repoDir });
 
     writeFileSync(join(repoDir, "local.txt"), "local\n");
@@ -3150,7 +3609,9 @@ const x = 1;
 
     const otherClone = join(tempDir, "diverged-clone");
     execFileSync("git", ["clone", remoteDir, otherClone]);
-    execFileSync("git", ["config", "user.email", "test@test.com"], { cwd: otherClone });
+    execFileSync("git", ["config", "user.email", "test@test.com"], {
+      cwd: otherClone,
+    });
     execFileSync("git", ["config", "user.name", "Test"], { cwd: otherClone });
     writeFileSync(join(otherClone, "remote.txt"), "remote\n");
     execFileSync("git", ["add", "remote.txt"], { cwd: otherClone });
@@ -3173,7 +3634,9 @@ const x = 1;
   it("resolves branch checkout targets with local precedence and origin normalization", async () => {
     const remoteDir = join(tempDir, "remote.git");
     execFileSync("git", ["init", "--bare", "-b", "main", remoteDir]);
-    execFileSync("git", ["remote", "add", "origin", remoteDir], { cwd: repoDir });
+    execFileSync("git", ["remote", "add", "origin", remoteDir], {
+      cwd: repoDir,
+    });
     execFileSync("git", ["push", "-u", "origin", "main"], { cwd: repoDir });
 
     execFileSync("git", ["checkout", "-b", "feature/local"], { cwd: repoDir });
@@ -3184,20 +3647,28 @@ const x = 1;
     execFileSync("git", ["-c", "commit.gpgsign=false", "commit", "-m", "shared branch"], {
       cwd: repoDir,
     });
-    execFileSync("git", ["push", "-u", "origin", "feature/shared"], { cwd: repoDir });
+    execFileSync("git", ["push", "-u", "origin", "feature/shared"], {
+      cwd: repoDir,
+    });
     execFileSync("git", ["checkout", "main"], { cwd: repoDir });
 
     const otherClone = join(tempDir, "other-clone");
     execFileSync("git", ["clone", remoteDir, otherClone]);
-    execFileSync("git", ["config", "user.email", "test@test.com"], { cwd: otherClone });
+    execFileSync("git", ["config", "user.email", "test@test.com"], {
+      cwd: otherClone,
+    });
     execFileSync("git", ["config", "user.name", "Test"], { cwd: otherClone });
-    execFileSync("git", ["checkout", "-b", "feature/remote-only"], { cwd: otherClone });
+    execFileSync("git", ["checkout", "-b", "feature/remote-only"], {
+      cwd: otherClone,
+    });
     writeFileSync(join(otherClone, "remote-only.txt"), "remote-only\n");
     execFileSync("git", ["add", "remote-only.txt"], { cwd: otherClone });
     execFileSync("git", ["-c", "commit.gpgsign=false", "commit", "-m", "remote only branch"], {
       cwd: otherClone,
     });
-    execFileSync("git", ["push", "-u", "origin", "feature/remote-only"], { cwd: otherClone });
+    execFileSync("git", ["push", "-u", "origin", "feature/remote-only"], {
+      cwd: otherClone,
+    });
     execFileSync("git", ["fetch", "origin"], { cwd: repoDir });
 
     await expect(resolveBranchCheckout(repoDir, "feature/local")).resolves.toEqual({
@@ -3236,20 +3707,28 @@ const x = 1;
   it("checks out a remote-only branch as a local tracking branch", async () => {
     const remoteDir = join(tempDir, "remote.git");
     execFileSync("git", ["init", "--bare", "-b", "main", remoteDir]);
-    execFileSync("git", ["remote", "add", "origin", remoteDir], { cwd: repoDir });
+    execFileSync("git", ["remote", "add", "origin", remoteDir], {
+      cwd: repoDir,
+    });
     execFileSync("git", ["push", "-u", "origin", "main"], { cwd: repoDir });
 
     const otherClone = join(tempDir, "other-clone");
     execFileSync("git", ["clone", remoteDir, otherClone]);
-    execFileSync("git", ["config", "user.email", "test@test.com"], { cwd: otherClone });
+    execFileSync("git", ["config", "user.email", "test@test.com"], {
+      cwd: otherClone,
+    });
     execFileSync("git", ["config", "user.name", "Test"], { cwd: otherClone });
-    execFileSync("git", ["checkout", "-b", "feature/remote-only"], { cwd: otherClone });
+    execFileSync("git", ["checkout", "-b", "feature/remote-only"], {
+      cwd: otherClone,
+    });
     writeFileSync(join(otherClone, "remote-only.txt"), "remote-only\n");
     execFileSync("git", ["add", "remote-only.txt"], { cwd: otherClone });
     execFileSync("git", ["-c", "commit.gpgsign=false", "commit", "-m", "remote only branch"], {
       cwd: otherClone,
     });
-    execFileSync("git", ["push", "-u", "origin", "feature/remote-only"], { cwd: otherClone });
+    execFileSync("git", ["push", "-u", "origin", "feature/remote-only"], {
+      cwd: otherClone,
+    });
     execFileSync("git", ["fetch", "origin"], { cwd: repoDir });
 
     const resolution = await resolveBranchCheckout(repoDir, "feature/remote-only");
@@ -3273,20 +3752,28 @@ const x = 1;
   it("normalizes explicit origin input when checking out a remote-only branch", async () => {
     const remoteDir = join(tempDir, "remote.git");
     execFileSync("git", ["init", "--bare", "-b", "main", remoteDir]);
-    execFileSync("git", ["remote", "add", "origin", remoteDir], { cwd: repoDir });
+    execFileSync("git", ["remote", "add", "origin", remoteDir], {
+      cwd: repoDir,
+    });
     execFileSync("git", ["push", "-u", "origin", "main"], { cwd: repoDir });
 
     const otherClone = join(tempDir, "other-clone");
     execFileSync("git", ["clone", remoteDir, otherClone]);
-    execFileSync("git", ["config", "user.email", "test@test.com"], { cwd: otherClone });
+    execFileSync("git", ["config", "user.email", "test@test.com"], {
+      cwd: otherClone,
+    });
     execFileSync("git", ["config", "user.name", "Test"], { cwd: otherClone });
-    execFileSync("git", ["checkout", "-b", "feature/remote-only"], { cwd: otherClone });
+    execFileSync("git", ["checkout", "-b", "feature/remote-only"], {
+      cwd: otherClone,
+    });
     writeFileSync(join(otherClone, "remote-only.txt"), "remote-only\n");
     execFileSync("git", ["add", "remote-only.txt"], { cwd: otherClone });
     execFileSync("git", ["-c", "commit.gpgsign=false", "commit", "-m", "remote only branch"], {
       cwd: otherClone,
     });
-    execFileSync("git", ["push", "-u", "origin", "feature/remote-only"], { cwd: otherClone });
+    execFileSync("git", ["push", "-u", "origin", "feature/remote-only"], {
+      cwd: otherClone,
+    });
     execFileSync("git", ["fetch", "origin"], { cwd: repoDir });
 
     const resolution = await resolveBranchCheckout(repoDir, "origin/feature/remote-only");
@@ -3310,7 +3797,9 @@ const x = 1;
   it("checks out the local branch when local and remote branches share a name", async () => {
     const remoteDir = join(tempDir, "remote.git");
     execFileSync("git", ["init", "--bare", "-b", "main", remoteDir]);
-    execFileSync("git", ["remote", "add", "origin", remoteDir], { cwd: repoDir });
+    execFileSync("git", ["remote", "add", "origin", remoteDir], {
+      cwd: repoDir,
+    });
     execFileSync("git", ["push", "-u", "origin", "main"], { cwd: repoDir });
     execFileSync("git", ["checkout", "-b", "feature/shared"], { cwd: repoDir });
     writeFileSync(join(repoDir, "shared.txt"), "shared\n");
@@ -3318,7 +3807,9 @@ const x = 1;
     execFileSync("git", ["-c", "commit.gpgsign=false", "commit", "-m", "shared branch"], {
       cwd: repoDir,
     });
-    execFileSync("git", ["push", "-u", "origin", "feature/shared"], { cwd: repoDir });
+    execFileSync("git", ["push", "-u", "origin", "feature/shared"], {
+      cwd: repoDir,
+    });
     execFileSync("git", ["checkout", "main"], { cwd: repoDir });
 
     const resolution = await resolveBranchCheckout(repoDir, "feature/shared");
@@ -3453,7 +3944,9 @@ const x = 1;
     execFileSync("git", ["remote", "add", "origin", "https://github.com/getpaseo/paseo.git"], {
       cwd: repoDir,
     });
-    execFileSync("git", ["config", "branch.tender-parrot.remote", "origin"], { cwd: repoDir });
+    execFileSync("git", ["config", "branch.tender-parrot.remote", "origin"], {
+      cwd: repoDir,
+    });
     execFileSync(
       "git",
       ["config", "branch.tender-parrot.merge", "refs/heads/refactor/workspace-scripts"],
@@ -3462,7 +3955,9 @@ const x = 1;
 
     const lookupTarget = await readPullRequestLookupTargetFromFacts(repoDir, paseoHome);
 
-    expect(lookupTarget).toMatchObject({ headRef: "refactor/workspace-scripts" });
+    expect(lookupTarget).toMatchObject({
+      headRef: "refactor/workspace-scripts",
+    });
     expect(lookupTarget?.headSha).toMatch(/^[0-9a-f]{40}$/);
   });
 
@@ -3471,7 +3966,9 @@ const x = 1;
     execFileSync("git", ["remote", "add", "origin", "https://github.com/getpaseo/paseo.git"], {
       cwd: repoDir,
     });
-    execFileSync("git", ["config", "branch.feature.remote", "origin"], { cwd: repoDir });
+    execFileSync("git", ["config", "branch.feature.remote", "origin"], {
+      cwd: repoDir,
+    });
     execFileSync("git", ["config", "branch.feature.merge", "refs/heads/feature"], {
       cwd: repoDir,
     });
@@ -3492,9 +3989,13 @@ const x = 1;
       execFileSync("git", ["remote", "add", "origin", "https://github.com/acme/repo.git"], {
         cwd: repoDir,
       });
-      execFileSync("git", ["branch", "contributor/old-change"], { cwd: repoDir });
+      execFileSync("git", ["branch", "contributor/old-change"], {
+        cwd: repoDir,
+      });
       execFileSync("git", ["branch", "new-change"], { cwd: repoDir });
-      execFileSync("git", ["config", "branch.new-change.remote", "origin"], { cwd: repoDir });
+      execFileSync("git", ["config", "branch.new-change.remote", "origin"], {
+        cwd: repoDir,
+      });
       execFileSync("git", ["config", "branch.new-change.merge", "refs/heads/new-change"], {
         cwd: repoDir,
       });
@@ -3542,7 +4043,9 @@ const x = 1;
     execFileSync("git", ["branch", "placeholder"], { cwd: repoDir });
     const workspaceDir = join(paseoHome, "worktrees", "repo", "renamed-by-agent");
     mkdirSync(join(paseoHome, "worktrees", "repo"), { recursive: true });
-    execFileSync("git", ["worktree", "add", workspaceDir, "placeholder"], { cwd: repoDir });
+    execFileSync("git", ["worktree", "add", workspaceDir, "placeholder"], {
+      cwd: repoDir,
+    });
     await writePaseoWorktreeMetadata(workspaceDir, {
       baseRefName: "main",
       changeRequestLookupTarget: {
@@ -3551,7 +4054,9 @@ const x = 1;
       },
     });
 
-    execFileSync("git", ["branch", "-m", "agent-chosen-name"], { cwd: workspaceDir });
+    execFileSync("git", ["branch", "-m", "agent-chosen-name"], {
+      cwd: workspaceDir,
+    });
     const requestedTargets: RequestedPullRequestTarget[] = [];
     const facts = await getCheckoutSnapshotFacts(workspaceDir, { paseoHome });
     const result = await getPullRequestStatus(
@@ -3569,6 +4074,36 @@ const x = 1;
     });
   });
 
+  it("adds the tracked fork owner to a branch hint recorded before the first push", async () => {
+    execFileSync("git", ["remote", "add", "origin", "https://github.com/acme/repo.git"], {
+      cwd: repoDir,
+    });
+    execFileSync("git", ["remote", "add", "fork", "https://github.com/contributor/repo.git"], {
+      cwd: repoDir,
+    });
+    const workspaceDir = join(paseoHome, "worktrees", "repo", "first-push");
+    mkdirSync(join(paseoHome, "worktrees", "repo"), { recursive: true });
+    execFileSync("git", ["worktree", "add", "-b", "feature", workspaceDir], {
+      cwd: repoDir,
+    });
+    await writePaseoWorktreeMetadata(workspaceDir, {
+      baseRefName: "main",
+      changeRequestLookupTarget: {
+        headRef: "feature",
+        localBranchName: "feature",
+      },
+    });
+    execFileSync("git", ["config", "branch.feature.remote", "fork"], {
+      cwd: repoDir,
+    });
+    execFileSync("git", ["config", "branch.feature.merge", "refs/heads/feature"], { cwd: repoDir });
+
+    expect(await readPullRequestLookupTargetFromFacts(workspaceDir, paseoHome)).toMatchObject({
+      headRef: "feature",
+      headRepositoryOwner: "contributor",
+    });
+  });
+
   it("does not replace a managed branch pin from shared push config", async () => {
     execFileSync("git", ["branch", "feature/pinned"], { cwd: repoDir });
     execFileSync("git", ["remote", "add", "origin", "https://github.com/acme/repo.git"], {
@@ -3579,7 +4114,9 @@ const x = 1;
     });
     const workspaceDir = join(paseoHome, "worktrees", "repo", "pinned-worktree");
     mkdirSync(join(paseoHome, "worktrees", "repo"), { recursive: true });
-    execFileSync("git", ["worktree", "add", workspaceDir, "feature/pinned"], { cwd: repoDir });
+    execFileSync("git", ["worktree", "add", workspaceDir, "feature/pinned"], {
+      cwd: repoDir,
+    });
     await writePaseoWorktreeMetadata(workspaceDir, {
       baseRefName: "main",
       changeRequestLookupTarget: {
@@ -3613,7 +4150,9 @@ const x = 1;
   });
 
   it("uses the checked-out branch instead of ambiguous legacy PR metadata", async () => {
-    execFileSync("git", ["branch", "contributor/old-change-1"], { cwd: repoDir });
+    execFileSync("git", ["branch", "contributor/old-change-1"], {
+      cwd: repoDir,
+    });
     const workspaceDir = join(paseoHome, "worktrees", "repo", "legacy-pr-worktree");
     mkdirSync(join(paseoHome, "worktrees", "repo"), { recursive: true });
     execFileSync("git", ["worktree", "add", workspaceDir, "contributor/old-change-1"], {
@@ -3650,9 +4189,13 @@ const x = 1;
       },
     });
     const requestedTargets: RequestedPullRequestTarget[] = [];
-    const forge = createGitHubServiceRecordingPullRequestTargets({ requestedTargets });
+    const forge = createGitHubServiceRecordingPullRequestTargets({
+      requestedTargets,
+    });
 
-    const forkFacts = await getCheckoutSnapshotFacts(workspaceDir, { paseoHome });
+    const forkFacts = await getCheckoutSnapshotFacts(workspaceDir, {
+      paseoHome,
+    });
     await getPullRequestStatus(
       workspaceDir,
       forge,
@@ -3665,7 +4208,9 @@ const x = 1;
     });
 
     execFileSync("git", ["checkout", "old-change"], { cwd: workspaceDir });
-    const ownerlessFacts = await getCheckoutSnapshotFacts(workspaceDir, { paseoHome });
+    const ownerlessFacts = await getCheckoutSnapshotFacts(workspaceDir, {
+      paseoHome,
+    });
     await getPullRequestStatus(
       workspaceDir,
       forge,
@@ -3715,7 +4260,9 @@ const x = 1;
       },
     });
     const requestedTargets: RequestedPullRequestTarget[] = [];
-    const forge = createGitHubServiceRecordingPullRequestTargets({ requestedTargets });
+    const forge = createGitHubServiceRecordingPullRequestTargets({
+      requestedTargets,
+    });
 
     const facts = await getCheckoutSnapshotFacts(workspaceDir, { paseoHome });
     await getPullRequestStatus(
@@ -3726,7 +4273,10 @@ const x = 1;
     );
 
     expect(requestedTargets).toEqual([
-      expect.objectContaining({ headRef: "old-change", headRepositoryOwner: "MixedOwner" }),
+      expect.objectContaining({
+        headRef: "old-change",
+        headRepositoryOwner: "MixedOwner",
+      }),
     ]);
 
     execFileSync(
@@ -3737,7 +4287,9 @@ const x = 1;
     execFileSync("git", ["config", "branch.mixedowner/old-change.remote", "replacement-fork"], {
       cwd: repoDir,
     });
-    const repointedFacts = await getCheckoutSnapshotFacts(workspaceDir, { paseoHome });
+    const repointedFacts = await getCheckoutSnapshotFacts(workspaceDir, {
+      paseoHome,
+    });
     await getPullRequestStatus(
       workspaceDir,
       forge,
@@ -3769,7 +4321,9 @@ const x = 1;
     const workspaceCwd = join(workspaceDir, "packages", "service");
     mkdirSync(workspaceCwd, { recursive: true });
     const requestedTargets: RequestedPullRequestTarget[] = [];
-    const forge = createGitHubServiceRecordingPullRequestTargets({ requestedTargets });
+    const forge = createGitHubServiceRecordingPullRequestTargets({
+      requestedTargets,
+    });
 
     await renameCurrentBranch(workspaceCwd, "feature/renamed");
     expect(
@@ -3777,7 +4331,9 @@ const x = 1;
     ).toMatchObject({
       localBranchName: "feature/renamed",
     });
-    const renamedFacts = await getCheckoutSnapshotFacts(workspaceDir, { paseoHome });
+    const renamedFacts = await getCheckoutSnapshotFacts(workspaceDir, {
+      paseoHome,
+    });
     const renamedStatus = await getPullRequestStatus(
       workspaceDir,
       forge,
@@ -3788,8 +4344,12 @@ const x = 1;
     expect(requestedTargets).toEqual([expect.objectContaining({ headRef: "feature/gitlab-mr" })]);
     expect(renamedStatus.status?.headRefName).toBe("feature/gitlab-mr");
 
-    execFileSync("git", ["checkout", "-b", "other-branch"], { cwd: workspaceDir });
-    const switchedFacts = await getCheckoutSnapshotFacts(workspaceDir, { paseoHome });
+    execFileSync("git", ["checkout", "-b", "other-branch"], {
+      cwd: workspaceDir,
+    });
+    const switchedFacts = await getCheckoutSnapshotFacts(workspaceDir, {
+      paseoHome,
+    });
     await getPullRequestStatus(
       workspaceDir,
       forge,
@@ -3838,8 +4398,12 @@ const x = 1;
       cwd: repoDir,
     });
     execFileSync("git", ["checkout", "-b", "topic"], { cwd: repoDir });
-    execFileSync("git", ["config", "branch.topic.remote", "contributor"], { cwd: repoDir });
-    execFileSync("git", ["config", "branch.topic.merge", "refs/heads/topic"], { cwd: repoDir });
+    execFileSync("git", ["config", "branch.topic.remote", "contributor"], {
+      cwd: repoDir,
+    });
+    execFileSync("git", ["config", "branch.topic.merge", "refs/heads/topic"], {
+      cwd: repoDir,
+    });
 
     const lookupTarget = await readPullRequestLookupTargetFromFacts(repoDir, paseoHome);
 
@@ -3898,13 +4462,17 @@ const x = 1;
 
     const lookupTarget = await readPullRequestLookupTargetFromFacts(repoDir, paseoHome);
 
-    expect(lookupTarget).toMatchObject({ headRef: "refactor/workspace-scripts" });
+    expect(lookupTarget).toMatchObject({
+      headRef: "refactor/workspace-scripts",
+    });
     expect(lookupTarget?.headSha).toMatch(/^[0-9a-f]{40}$/);
   });
 
   it("keeps the fork owner when same-repo comparison is indeterminate", async () => {
     execFileSync("git", ["checkout", "-b", "chethanuk/main"], { cwd: repoDir });
-    execFileSync("git", ["remote", "add", "origin", "not-a-github-remote"], { cwd: repoDir });
+    execFileSync("git", ["remote", "add", "origin", "not-a-github-remote"], {
+      cwd: repoDir,
+    });
     execFileSync("git", ["remote", "add", "paseo-pr-345", "git@github.com:chethanuk/paseo.git"], {
       cwd: repoDir,
     });
@@ -3917,7 +4485,10 @@ const x = 1;
 
     const lookupTarget = await readPullRequestLookupTargetFromFacts(repoDir, paseoHome);
 
-    expect(lookupTarget).toMatchObject({ headRef: "main", headRepositoryOwner: "chethanuk" });
+    expect(lookupTarget).toMatchObject({
+      headRef: "main",
+      headRepositoryOwner: "chethanuk",
+    });
     expect(lookupTarget?.headSha).toMatch(/^[0-9a-f]{40}$/);
   });
 
@@ -3936,7 +4507,9 @@ const x = 1;
       cwd: repoDir,
     });
     const requestedTargets: RequestedPullRequestTarget[] = [];
-    const github = createGitHubServiceRecordingPullRequestTargets({ requestedTargets });
+    const github = createGitHubServiceRecordingPullRequestTargets({
+      requestedTargets,
+    });
 
     const factsTarget = await readPullRequestLookupTargetFromFacts(repoDir, paseoHome);
     await getPullRequestStatus(
@@ -3947,10 +4520,16 @@ const x = 1;
     );
 
     expect(getBranchUpstream(repoDir)).toBeNull();
-    expect(factsTarget).toMatchObject({ headRef: "main", headRepositoryOwner: "chethanuk" });
+    expect(factsTarget).toMatchObject({
+      headRef: "main",
+      headRepositoryOwner: "chethanuk",
+    });
     expect(factsTarget?.headSha).toMatch(/^[0-9a-f]{40}$/);
     expect(requestedTargets).toEqual([
-      expect.objectContaining({ headRef: "main", headRepositoryOwner: "chethanuk" }),
+      expect.objectContaining({
+        headRef: "main",
+        headRepositoryOwner: "chethanuk",
+      }),
     ]);
   });
 
@@ -3959,7 +4538,9 @@ const x = 1;
     execFileSync("git", ["remote", "add", "origin", "https://github.com/getpaseo/paseo.git"], {
       cwd: repoDir,
     });
-    execFileSync("git", ["config", "branch.tender-parrot.remote", "origin"], { cwd: repoDir });
+    execFileSync("git", ["config", "branch.tender-parrot.remote", "origin"], {
+      cwd: repoDir,
+    });
     execFileSync("git", ["config", "branch.tender-parrot.merge", "refs/heads/main"], {
       cwd: repoDir,
     });
@@ -4019,7 +4600,9 @@ const x = 1;
     execFileSync("git", ["remote", "add", "origin", "https://github.com/getpaseo/paseo.git"], {
       cwd: repoDir,
     });
-    execFileSync("git", ["config", "branch.tender-parrot.remote", "origin"], { cwd: repoDir });
+    execFileSync("git", ["config", "branch.tender-parrot.remote", "origin"], {
+      cwd: repoDir,
+    });
     execFileSync(
       "git",
       ["config", "branch.tender-parrot.merge", "refs/heads/refactor/workspace-scripts"],
@@ -4027,7 +4610,9 @@ const x = 1;
     );
     const factsTarget = await readPullRequestLookupTargetFromFacts(repoDir, paseoHome);
     const requestedTargets: RequestedPullRequestTarget[] = [];
-    const github = createGitHubServiceRecordingPullRequestTargets({ requestedTargets });
+    const github = createGitHubServiceRecordingPullRequestTargets({
+      requestedTargets,
+    });
 
     await getPullRequestStatus(
       repoDir,
@@ -4104,7 +4689,9 @@ const x = 1;
   it("looks up PR status again when switching branches at the same commit", async () => {
     execFileSync("git", ["checkout", "-b", "feature"], { cwd: repoDir });
     const requestedTargets: RequestedPullRequestTarget[] = [];
-    const forge = createGitHubServiceRecordingPullRequestTargets({ requestedTargets });
+    const forge = createGitHubServiceRecordingPullRequestTargets({
+      requestedTargets,
+    });
 
     const feature = await getPullRequestStatus(repoDir, forge);
     execFileSync("git", ["checkout", "main"], { cwd: repoDir });
@@ -4267,7 +4854,9 @@ const x = 1;
       service.getCurrentPullRequestStatus = async () => {
         callCount += 1;
         if (callCount === 1) {
-          return createPullRequestStatus({ url: "https://gitea.example.com/acme/repo/pulls/7" });
+          return createPullRequestStatus({
+            url: "https://gitea.example.com/acme/repo/pulls/7",
+          });
         }
         throw new TeaCommandError({
           args: ["pr", "list"],
@@ -4452,7 +5041,9 @@ const x = 1;
     });
     execFileSync("git", ["config", "commit.gpgsign", "true"], { cwd: repoDir });
     execFileSync("git", ["config", "gpg.format", "openpgp"], { cwd: repoDir });
-    execFileSync("git", ["config", "gpg.program", process.execPath], { cwd: repoDir });
+    execFileSync("git", ["config", "gpg.program", process.execPath], {
+      cwd: repoDir,
+    });
 
     await expect(mergeToBase(repoDir, { baseRef: "main", mode: "squash" })).rejects.toThrow(
       "failed to sign the data",
@@ -4484,7 +5075,9 @@ const x = 1;
       cwd: worktree.worktreePath,
     });
 
-    const status = await getCheckoutStatus(worktree.worktreePath, { paseoHome });
+    const status = await getCheckoutStatus(worktree.worktreePath, {
+      paseoHome,
+    });
     expect(status.isGit).toBe(true);
     expect(status.baseRef).toBe("develop");
     expect(status.aheadBehind?.ahead).toBe(1);
@@ -4557,6 +5150,230 @@ const x = 1;
     await expect(resolveRepositoryDefaultBranch(repoDir)).resolves.toBe("main");
   });
 
+  it("compares a local checkout against the default branch new worktrees start from", async () => {
+    execFileSync("git", ["branch", "-m", "main", "trunk"], { cwd: repoDir });
+    execFileSync("git", ["checkout", "-b", "feature"], { cwd: repoDir });
+    commitFile(repoDir, "feature.txt", "feature\n", "feature");
+
+    expect(await getCheckoutStatus(repoDir, { paseoHome })).toMatchObject({
+      baseRef: "trunk",
+      aheadBehind: { ahead: 1, behind: 0 },
+    });
+
+    execFileSync("git", ["checkout", "trunk"], { cwd: repoDir });
+    __resetCheckoutShortstatCacheForTests();
+    expect(await getCheckoutStatus(repoDir, { paseoHome })).toMatchObject({
+      baseRef: "trunk",
+      aheadBehind: null,
+    });
+  });
+
+  // New Workspace preselects the default the daemon reports, and Git actions read whether the
+  // checkout is on its base from the daemon instead of parsing refs.
+  describe("the base a checkout reports", () => {
+    it("reports the repository default while the checkout sits on a feature branch", async () => {
+      setupRemoteTrackingMain(repoDir, tempDir);
+      execFileSync("git", ["checkout", "-b", "feature"], { cwd: repoDir });
+
+      expect(await getCheckoutStatus(repoDir, { paseoHome })).toMatchObject({
+        currentBranch: "feature",
+        defaultBaseRef: "refs/remotes/origin/main",
+        baseRefBranch: { branch: "main", remote: null, isCurrent: false },
+      });
+
+      execFileSync("git", ["checkout", "main"], { cwd: repoDir });
+      expect(await getCheckoutStatus(repoDir, { paseoHome })).toMatchObject({
+        defaultBaseRef: "refs/remotes/origin/main",
+        baseRefBranch: { branch: "main", remote: null, isCurrent: true },
+      });
+    });
+
+    it("recognizes a worktree checked out on the default branch as on its base", async () => {
+      setupRemoteTrackingMain(repoDir, tempDir);
+      execFileSync("git", ["checkout", "-b", "unrelated"], { cwd: repoDir });
+      const onMain = await createLegacyWorktreeForTest({
+        cwd: repoDir,
+        worktreeSlug: "on-main",
+        source: { kind: "checkout-branch", branchName: "main" },
+        paseoHome,
+      });
+      const feature = await createLegacyWorktreeForTest({
+        cwd: repoDir,
+        branchName: "feature",
+        baseBranch: "main",
+        worktreeSlug: "feature",
+        paseoHome,
+      });
+
+      expect(await getCheckoutStatus(onMain.worktreePath, { paseoHome })).toMatchObject({
+        currentBranch: "main",
+        baseRefExact: "refs/remotes/origin/main",
+        defaultBaseRef: "refs/remotes/origin/main",
+        baseRefBranch: { branch: "main", remote: "origin", isCurrent: true },
+      });
+      expect(await getCheckoutStatus(feature.worktreePath, { paseoHome })).toMatchObject({
+        currentBranch: "feature",
+        baseRefExact: "refs/remotes/origin/main",
+        baseRefBranch: { branch: "main", remote: "origin", isCurrent: false },
+      });
+    });
+
+    it("reports a branch that only shares its name with a remote base as off base", async () => {
+      setupRemoteTrackingMain(repoDir, tempDir);
+      execFileSync("git", ["checkout", "-b", "unrelated"], { cwd: repoDir });
+      execFileSync("git", ["branch", "--unset-upstream", "main"], {
+        cwd: repoDir,
+      });
+      const onMain = await createLegacyWorktreeForTest({
+        cwd: repoDir,
+        worktreeSlug: "untracked-main",
+        source: { kind: "checkout-branch", branchName: "main" },
+        paseoHome,
+      });
+
+      expect(await getCheckoutStatus(onMain.worktreePath, { paseoHome })).toMatchObject({
+        currentBranch: "main",
+        baseRefExact: "refs/remotes/origin/main",
+        baseRefBranch: { branch: "main", remote: "origin", isCurrent: false },
+      });
+    });
+
+    // A fork whose local main tracks upstream/main. Origin holds main as it was when the fork
+    // was made, and upstream has moved on. The checkout sits on a feature branch off old main.
+    function setupForkOnFeatureBranch(): void {
+      const { cloneUpstream } = setupRemoteTrackingMain(repoDir, tempDir, "upstream");
+      const cloneDir = cloneUpstream();
+      execFileSync("git", ["remote", "add", "origin", join(tempDir, "fork.git")], {
+        cwd: repoDir,
+      });
+      execFileSync("git", ["update-ref", "refs/remotes/origin/main", "refs/heads/main"], {
+        cwd: repoDir,
+      });
+      commitFile(cloneDir, "upstream.txt", "upstream\n", "upstream moved on");
+      execFileSync("git", ["push"], { cwd: cloneDir });
+      execFileSync("git", ["fetch", "upstream"], { cwd: repoDir });
+      execFileSync("git", ["checkout", "-b", "feature"], { cwd: repoDir });
+      commitFile(repoDir, "feature.txt", "feature\n", "feature");
+    }
+
+    it("compares a fork's checkout against the upstream its default branch tracks", async () => {
+      setupForkOnFeatureBranch();
+
+      expect(await getCheckoutStatus(repoDir, { paseoHome })).toMatchObject({
+        defaultBaseRef: "refs/remotes/upstream/main",
+        comparisonBaseRef: "refs/remotes/upstream/main",
+        aheadBehind: { ahead: 1, behind: 1 },
+        baseRefBranch: { branch: "main", remote: null, isCurrent: false },
+      });
+
+      const onMain = await createLegacyWorktreeForTest({
+        cwd: repoDir,
+        worktreeSlug: "fork-main",
+        source: { kind: "checkout-branch", branchName: "main" },
+        paseoHome,
+      });
+      expect(await getCheckoutStatus(onMain.worktreePath, { paseoHome })).toMatchObject({
+        baseRefExact: "refs/remotes/upstream/main",
+        baseRefBranch: { branch: "main", remote: "upstream", isCurrent: true },
+      });
+    });
+
+    it("updates a fork's checkout from the upstream it compares against", async () => {
+      setupForkOnFeatureBranch();
+
+      await mergeFromBase(repoDir, {
+        baseRef: "main",
+        requireCleanTarget: true,
+      });
+
+      expect(existsSync(join(repoDir, "upstream.txt"))).toBe(true);
+      expect(await getCheckoutStatus(repoDir, { paseoHome })).toMatchObject({
+        aheadBehind: { ahead: 2, behind: 0 },
+      });
+    });
+
+    it("compares and updates against the default it selected when main tracks another remote", async () => {
+      setupForkOnFeatureBranch();
+      // Only upstream advertises a default branch, while local main tracks origin.
+      execFileSync("git", ["remote", "set-head", "upstream", "main"], {
+        cwd: repoDir,
+      });
+      execFileSync("git", ["branch", "--set-upstream-to=origin/main", "main"], {
+        cwd: repoDir,
+      });
+
+      expect(await getCheckoutStatus(repoDir, { paseoHome })).toMatchObject({
+        baseRef: "main",
+        defaultBaseRef: "refs/remotes/upstream/main",
+        comparisonBaseRef: "refs/remotes/upstream/main",
+        aheadBehind: { ahead: 1, behind: 1 },
+      });
+
+      await mergeFromBase(repoDir, {
+        baseRef: "main",
+        requireCleanTarget: true,
+      });
+
+      expect(existsSync(join(repoDir, "upstream.txt"))).toBe(true);
+      const diff = await getCheckoutDiff(repoDir, {
+        mode: "base",
+        baseRef: "main",
+      });
+      expect(diff.diff).not.toContain("upstream.txt");
+      expect(diff.diff).toContain("feature.txt");
+    });
+
+    it("compares the default branch and a detached checkout against the default it selected", async () => {
+      setupForkOnFeatureBranch();
+      execFileSync("git", ["remote", "set-head", "upstream", "main"], {
+        cwd: repoDir,
+      });
+      execFileSync("git", ["branch", "--set-upstream-to=origin/main", "main"], {
+        cwd: repoDir,
+      });
+      execFileSync("git", ["checkout", "main"], { cwd: repoDir });
+      execFileSync("git", ["merge", "--ff-only", "upstream/main"], {
+        cwd: repoDir,
+      });
+
+      expect(await getCheckoutStatus(repoDir, { paseoHome })).toMatchObject({
+        defaultBaseRef: "refs/remotes/upstream/main",
+        comparisonBaseRef: "refs/remotes/upstream/main",
+      });
+      expect((await getCheckoutDiff(repoDir, { mode: "base" })).diff).not.toContain("upstream.txt");
+      const facts = await getCheckoutSnapshotFacts(repoDir, { paseoHome });
+      expect(await getCheckoutShortstat(repoDir, { paseoHome, facts }, { force: true })).toBeNull();
+
+      execFileSync("git", ["checkout", "--detach"], { cwd: repoDir });
+
+      expect(await getCheckoutStatus(repoDir, { paseoHome })).toMatchObject({
+        defaultBaseRef: "refs/remotes/upstream/main",
+        comparisonBaseRef: "refs/remotes/upstream/main",
+      });
+      expect((await getCheckoutDiff(repoDir, { mode: "base" })).diff).not.toContain("upstream.txt");
+    });
+
+    it("keeps origin when a fork's diff names origin/main", async () => {
+      setupForkOnFeatureBranch();
+      execFileSync("git", ["merge", "--no-edit", "upstream/main"], {
+        cwd: repoDir,
+      });
+
+      const againstOrigin = await getCheckoutDiff(repoDir, {
+        mode: "base",
+        baseRef: "origin/main",
+      });
+      const againstMain = await getCheckoutDiff(repoDir, {
+        mode: "base",
+        baseRef: "main",
+      });
+
+      expect(againstOrigin.diff).toContain("upstream.txt");
+      expect(againstMain.diff).not.toContain("upstream.txt");
+      expect(againstMain.diff).toContain("feature.txt");
+    });
+  });
+
   it("merges to stored baseRefName when baseRef is not provided", async () => {
     // Create a non-default base branch with a unique commit.
     execFileSync("git", ["checkout", "-b", "develop"], { cwd: repoDir });
@@ -4581,7 +5398,9 @@ const x = 1;
     execFileSync("git", ["-c", "commit.gpgsign=false", "commit", "-m", "feature commit"], {
       cwd: worktree.worktreePath,
     });
-    const featureCommit = execFileSync("git", ["rev-parse", "HEAD"], { cwd: worktree.worktreePath })
+    const featureCommit = execFileSync("git", ["rev-parse", "HEAD"], {
+      cwd: worktree.worktreePath,
+    })
       .toString()
       .trim();
 
@@ -4621,7 +5440,9 @@ const x = 1;
     const baseDiff = await getCheckoutDiff(worktree.worktreePath, { mode: "base" }, { paseoHome });
     expect(baseDiff.diff).toContain("feature.txt");
 
-    const shortstat = await getCheckoutShortstat(worktree.worktreePath, { paseoHome });
+    const shortstat = await getCheckoutShortstat(worktree.worktreePath, {
+      paseoHome,
+    });
     expect(shortstat).toEqual({ additions: 1, deletions: 0 });
   });
 
@@ -4637,7 +5458,9 @@ const x = 1;
     const metadataPath = await getPaseoWorktreeMetadataPath(worktree.worktreePath);
     rmSync(metadataPath, { force: true });
 
-    const status = await getCheckoutStatus(worktree.worktreePath, { paseoHome });
+    const status = await getCheckoutStatus(worktree.worktreePath, {
+      paseoHome,
+    });
     expect(status.isGit).toBe(true);
     expect(status.currentBranch).toBe("feature");
     expect(realpathSync.native(status.repoRoot)).toBe(realpathSync.native(worktree.worktreePath));
@@ -4659,7 +5482,10 @@ const x = 1;
 
       const entries = parseWorktreeList(output);
       expect(entries).toHaveLength(2);
-      expect(entries[0]).toEqual({ path: "/home/user/repo", branchRef: "refs/heads/main" });
+      expect(entries[0]).toEqual({
+        path: "/home/user/repo",
+        branchRef: "refs/heads/main",
+      });
       expect(entries[1]).toEqual({
         path: "/home/user/.paseo/worktrees/feature",
         branchRef: "refs/heads/feature",
@@ -4739,16 +5565,22 @@ describe("updateCheckoutIndex", () => {
 
       await updateCheckoutIndex(repoDir, "stage", ["file.txt"]);
       expect(
-        execFileSync("git", ["diff", "--cached", "--name-only"], { cwd: repoDir }).toString(),
+        execFileSync("git", ["diff", "--cached", "--name-only"], {
+          cwd: repoDir,
+        }).toString(),
       ).toBe("file.txt\n");
 
       await updateCheckoutIndex(repoDir, "unstage", ["file.txt"]);
       expect(
-        execFileSync("git", ["diff", "--cached", "--name-only"], { cwd: repoDir }).toString(),
+        execFileSync("git", ["diff", "--cached", "--name-only"], {
+          cwd: repoDir,
+        }).toString(),
       ).toBe("");
-      expect(execFileSync("git", ["status", "--porcelain"], { cwd: repoDir }).toString()).toContain(
-        "other.txt",
-      );
+      expect(
+        execFileSync("git", ["status", "--porcelain"], {
+          cwd: repoDir,
+        }).toString(),
+      ).toContain("other.txt");
     } finally {
       rmSync(tempDir, { recursive: true, force: true });
     }
@@ -4765,9 +5597,11 @@ describe("updateCheckoutIndex", () => {
       await updateCheckoutIndex(repoDir, "unstage", []);
 
       expect(readTextFile(join(repoDir, "new.txt"))).toBe("new\n");
-      expect(execFileSync("git", ["status", "--porcelain"], { cwd: repoDir }).toString()).toBe(
-        "?? new.txt\n",
-      );
+      expect(
+        execFileSync("git", ["status", "--porcelain"], {
+          cwd: repoDir,
+        }).toString(),
+      ).toBe("?? new.txt\n");
     } finally {
       rmSync(tempDir, { recursive: true, force: true });
     }
@@ -4789,7 +5623,9 @@ describe("discardChanges", () => {
       expect(readTextFile(join(repoDir, "file.txt"))).toBe("hello\n");
       expect(existsSync(join(repoDir, "staged.txt"))).toBe(false);
       expect(existsSync(join(repoDir, "junk"))).toBe(false);
-      const status = execFileSync("git", ["status", "--porcelain"], { cwd: repoDir })
+      const status = execFileSync("git", ["status", "--porcelain"], {
+        cwd: repoDir,
+      })
         .toString()
         .trim();
       expect(status).toBe("");
@@ -4807,7 +5643,11 @@ describe("discardChanges", () => {
 
       expect(readTextFile(join(repoDir, "file.txt"))).toBe("hello\n");
       expect(existsSync(join(repoDir, "renamed.txt"))).toBe(false);
-      expect(execFileSync("git", ["status", "--porcelain"], { cwd: repoDir }).toString()).toBe("");
+      expect(
+        execFileSync("git", ["status", "--porcelain"], {
+          cwd: repoDir,
+        }).toString(),
+      ).toBe("");
     } finally {
       rmSync(tempDir, { recursive: true, force: true });
     }
@@ -4825,7 +5665,11 @@ describe("discardChanges", () => {
       await discardChanges(repoDir, ["new.txt"]);
 
       expect(existsSync(join(repoDir, "new.txt"))).toBe(false);
-      expect(execFileSync("git", ["status", "--porcelain"], { cwd: repoDir }).toString()).toBe("");
+      expect(
+        execFileSync("git", ["status", "--porcelain"], {
+          cwd: repoDir,
+        }).toString(),
+      ).toBe("");
     } finally {
       rmSync(tempDir, { recursive: true, force: true });
     }
@@ -4849,9 +5693,11 @@ describe("discardChanges", () => {
       expect(readTextFile(join(repoDir, "nested", "tracked.txt"))).toBe("original\n");
       expect(existsSync(join(repoDir, "nested", "untracked.txt"))).toBe(false);
       expect(readFileSync(join(repoDir, "outside.txt"), "utf8")).toBe("keep\n");
-      expect(execFileSync("git", ["status", "--porcelain"], { cwd: repoDir }).toString()).toBe(
-        "?? outside.txt\n",
-      );
+      expect(
+        execFileSync("git", ["status", "--porcelain"], {
+          cwd: repoDir,
+        }).toString(),
+      ).toBe("?? outside.txt\n");
     } finally {
       rmSync(tempDir, { recursive: true, force: true });
     }

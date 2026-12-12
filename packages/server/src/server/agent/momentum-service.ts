@@ -44,7 +44,11 @@ const STARTUP_LIMIT = 25;
 const RECENT_ACTIVITY_MS = 30 * 24 * 60 * 60 * 1_000;
 const DEFAULT_MOMENTUM_PROVIDERS = [
   { provider: "pi", model: "openai/gpt-6.1-terra", thinkingOptionId: "low" },
-  { provider: "pi", model: "anthropic/claude-haiku-5-5", thinkingOptionId: "low" },
+  {
+    provider: "pi",
+    model: "anthropic/claude-haiku-5-5",
+    thinkingOptionId: "low",
+  },
 ];
 
 export class MomentumService {
@@ -151,7 +155,10 @@ export class MomentumService {
       schema: PROJECT_SUMMARY_SCHEMA,
       schemaName: "ProjectMomentum",
       prompt: buildProjectPrompt(departure, previous),
-      agentConfigOverrides: { title: "Project Momentum summary", internal: true },
+      agentConfigOverrides: {
+        title: "Project Momentum summary",
+        internal: true,
+      },
       logger: this.deps.logger,
       // Record which candidate actually produced the summary.
       runner: async (options) => {
@@ -324,7 +331,11 @@ export class MomentumService {
         },
       });
       const momentumProviders = providers.map((provider) => {
-        const candidate: { provider: string; model?: string; thinkingOptionId: "low" } = {
+        const candidate: {
+          provider: string;
+          model?: string;
+          thinkingOptionId: "low";
+        } = {
           provider: provider.provider,
           thinkingOptionId: "low",
         };
@@ -339,11 +350,15 @@ export class MomentumService {
         maxRetries: 1,
         schema: MOMENTUM_SCHEMA,
         schemaName: "Momentum",
-        prompt: buildMomentumPrompt(agent, this.deps.agentManager.getTimeline(agent.id)),
+        prompt: buildMomentumPrompt(agent, await this.deps.agentManager.getTimeline(agent.id)),
         agentConfigOverrides: { title: "Momentum summary", internal: true },
         logger: this.deps.logger,
       });
-      const momentum = { ...summary, sourceUpdatedAt, generatedAt: new Date().toISOString() };
+      const momentum = {
+        ...summary,
+        sourceUpdatedAt,
+        generatedAt: new Date().toISOString(),
+      };
       this.deps.agentManager.setMomentum(agent.id, momentum);
       if (agent.workspaceId) {
         await this.cache.record([
@@ -385,7 +400,11 @@ function buildMomentumPrompt(agent: ManagedAgent, timeline: readonly AgentTimeli
   } else if (agent.attention.requiresAttention) {
     attention = `Paseo attention reason: ${agent.attention.attentionReason}.`;
   }
-  return `Summarize this coding-agent session for a desktop hover card. Be specific and concise. Do not invent work, blockers, or user requests. “next” is the most likely concrete next action, not generic advice.\n\nAgent title: ${agent.config.title ?? "(untitled)"}\nLifecycle: ${agent.lifecycle}\n${attention}\n\nRecent transcript:\n${context || "(No recent transcript available.)"}`;
+  return `Summarize this coding-agent session for a desktop hover card. Be specific and concise. Do not invent work, blockers, or user requests. “next” is the most likely concrete next action, not generic advice.\n\nAgent title: ${
+    agent.config.title ?? "(untitled)"
+  }\nLifecycle: ${agent.lifecycle}\n${attention}\n\nRecent transcript:\n${
+    context || "(No recent transcript available.)"
+  }`;
 }
 
 /** Keeps the first `limit` words; the model is told the limit, this enforces it. */
@@ -403,5 +422,11 @@ function buildProjectPrompt(departure: AgentDeparture, previous: ProjectMomentum
   const before = previous
     ? `Earlier project summary (written ${previous.generatedAt}):\nLatest: ${previous.latest}\nNext: ${previous.next}`
     : "There is no earlier summary for this project.";
-  return `A coding-agent session in a project is ending (${departure.reason}). Write a short project status for a hover card shown when no agent is active.\n\n"latest": what was most recently done in this project, at most ${PROJECT_SUMMARY_WORDS} words. "next": the most likely concrete next steps, at most ${PROJECT_SUMMARY_WORDS} words. Be specific. Do not invent work, blockers or requests. Keep still-relevant facts from the earlier summary when this session does not replace them.\n\nEnding session title: ${departure.record.title ?? "(untitled)"}\n\n${before}\n\nRecent transcript of the ending session:\n${transcript || "(No transcript available.)"}`;
+  return `A coding-agent session in a project is ending (${
+    departure.reason
+  }). Write a short project status for a hover card shown when no agent is active.\n\n"latest": what was most recently done in this project, at most ${PROJECT_SUMMARY_WORDS} words. "next": the most likely concrete next steps, at most ${PROJECT_SUMMARY_WORDS} words. Be specific. Do not invent work, blockers or requests. Keep still-relevant facts from the earlier summary when this session does not replace them.\n\nEnding session title: ${
+    departure.record.title ?? "(untitled)"
+  }\n\n${before}\n\nRecent transcript of the ending session:\n${
+    transcript || "(No transcript available.)"
+  }`;
 }

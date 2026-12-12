@@ -58,16 +58,18 @@ export async function resolveAgentEntry(
     return null;
   }
 
-  const fetchResult = await client.fetchAgent({ agentId: trimmed });
+  const isFullId = FULL_AGENT_UUID_PATTERN.test(trimmed);
+  const lookup = isFullId ? trimmed.toLowerCase() : trimmed;
+  const fetchResult = await client.fetchAgent({ agentId: lookup });
   if (fetchResult) {
     // COMPAT(fullAgentIdExact): daemons before v0.16.0 resolve a full agent ID that matches no
-    // agent to an agent titled with it, so accept their answer only when it is that ID.
-    if (!FULL_AGENT_UUID_PATTERN.test(trimmed) || fetchResult.agent.id === trimmed.toLowerCase()) {
+    // agent to an agent titled with it, so accept their answer only when it is that ID. Remove after 2027-05-15.
+    if (!isFullId || fetchResult.agent.id.toLowerCase() === lookup) {
       return fetchResult.agent;
     }
     return null;
   }
-  if (FULL_AGENT_UUID_PATTERN.test(trimmed)) {
+  if (isFullId) {
     return null;
   }
 

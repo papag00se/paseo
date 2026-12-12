@@ -70,7 +70,9 @@ function tmpCwd(): string {
 
 test("DaemonClient connects to a password-protected daemon", async () => {
   const daemon = await createTestPaseoDaemon({
-    auth: { password: "$2b$12$GMhF7pN4QnMlHOQXOqjd1OitKWPSmAO3FwB0PHzKtcZR/sAMryz76" },
+    auth: {
+      password: "$2b$12$GMhF7pN4QnMlHOQXOqjd1OitKWPSmAO3FwB0PHzKtcZR/sAMryz76",
+    },
   });
   const client = new DaemonClient({
     url: `ws://127.0.0.1:${daemon.port}/ws`,
@@ -89,7 +91,9 @@ test("DaemonClient connects to a password-protected daemon", async () => {
 
 test("DaemonClient surfaces password auth failures from WebSocket close reasons", async () => {
   const daemon = await createTestPaseoDaemon({
-    auth: { password: "$2b$12$GMhF7pN4QnMlHOQXOqjd1OitKWPSmAO3FwB0PHzKtcZR/sAMryz76" },
+    auth: {
+      password: "$2b$12$GMhF7pN4QnMlHOQXOqjd1OitKWPSmAO3FwB0PHzKtcZR/sAMryz76",
+    },
   });
   const missingPasswordClient = new DaemonClient({
     url: `ws://127.0.0.1:${daemon.port}/ws`,
@@ -275,12 +279,19 @@ test("DaemonClient uploads a >24 MiB multi-photo batch sequentially with support
 
     expect(receivedPrompts).toHaveLength(1);
     const promptBlocks = receivedPrompts[0] as Array<Record<string, unknown>>;
-    expect(promptBlocks[0]).toEqual({ type: "text", text: "Describe all 13 photos" });
+    expect(promptBlocks[0]).toEqual({
+      type: "text",
+      text: "Describe all 13 photos",
+    });
     const imageBlocks = promptBlocks.filter((block) => block.type === "image");
     expect(imageBlocks).toHaveLength(photoCount);
     expect(promptBlocks.filter((block) => block.type === "uploaded_file")).toHaveLength(0);
     for (let index = 0; index < photoCount; index += 1) {
-      const block = imageBlocks[index] as { type: "image"; data: string; mimeType: string };
+      const block = imageBlocks[index] as {
+        type: "image";
+        data: string;
+        mimeType: string;
+      };
       expect(block.mimeType).toBe("image/jpeg");
       const decoded = Buffer.from(block.data, "base64");
       expect(decoded.byteLength).toBe(photoSize);
@@ -290,7 +301,9 @@ test("DaemonClient uploads a >24 MiB multi-photo batch sequentially with support
     }
 
     // Timeline projection keeps lightweight uploaded image metadata for reload/cross-device rendering.
-    const timeline = await client.fetchAgentTimeline(agent.id, { projection: "canonical" });
+    const timeline = await client.fetchAgentTimeline(agent.id, {
+      projection: "canonical",
+    });
     const userRow = timeline.entries.find(
       (entry) =>
         entry.item.type === "user_message" && entry.item.clientMessageId === "msg-batch-13",
@@ -497,7 +510,9 @@ export default function contribute(server: { registerProvider(p: ProviderRegistr
       .split("\n")
       .map(
         (line) =>
-          JSON.parse(line) as { input: { type: string; content: Array<Record<string, unknown>> } },
+          JSON.parse(line) as {
+            input: { type: string; content: Array<Record<string, unknown>> };
+          },
       );
     expect(loggedLines).toHaveLength(3);
     for (const logged of loggedLines) {
@@ -515,7 +530,9 @@ export default function contribute(server: { registerProvider(p: ProviderRegistr
       expect(JSON.stringify(logged)).not.toContain(upload.file!.path);
     }
 
-    const timeline = await client.fetchAgentTimeline(agent.id, { projection: "canonical" });
+    const timeline = await client.fetchAgentTimeline(agent.id, {
+      projection: "canonical",
+    });
     for (const clientMessageId of ["plugin-create-img", "plugin-send-img", "plugin-queue-img"]) {
       const userRow = timeline.entries.find(
         (entry) =>
@@ -578,7 +595,9 @@ test("agent.config.apply sets an option that has no control and the next snapsho
     });
     expect(agent.options?.sandbox_mode).toBeUndefined();
 
-    await client.applyAgentConfig(agent.id, { options: { sandbox_mode: "read-only" } });
+    await client.applyAgentConfig(agent.id, {
+      options: { sandbox_mode: "read-only" },
+    });
 
     expect(applied).toEqual([expect.objectContaining({ sandbox_mode: "read-only" })]);
     const next = await client.fetchAgent(agent.id);
@@ -587,6 +606,83 @@ test("agent.config.apply sets an option that has no control and the next snapsho
   } finally {
     await client.close();
     await daemon.close();
+  }
+});
+
+test("listing commands after importing archived history does not call the provider", async () => {
+  const clients = createTestAgentClients();
+  const codex = clients.codex as AgentClient;
+  const listed: string[] = [];
+  // Records which session phase lists commands; behavior is the fake client's.
+  function recordListCommands(session: AgentSession, phase: string): AgentSession {
+    const list = session.listCommands?.bind(session);
+    session.listCommands = async () => {
+      listed.push(phase);
+      return (await list?.()) ?? [];
+    };
+    return session;
+  }
+  const recordingCodex: AgentClient = Object.create(codex, {
+    createSession: {
+      value: async (...args: Parameters<AgentClient["createSession"]>) =>
+        recordListCommands(await codex.createSession(...args), "created"),
+    },
+    resumeSession: {
+      value: async (...args: Parameters<AgentClient["resumeSession"]>) =>
+        recordListCommands(await codex.resumeSession(...args), "resumed"),
+    },
+  });
+  const root = mkdtempSync(path.join(tmpdir(), "paseo-archived-commands-"));
+  const cwd = path.join(root, "repo");
+  const staticDir = path.join(root, "static");
+  mkdirSync(cwd);
+  mkdirSync(staticDir);
+  const startDaemon = () =>
+    createTestPaseoDaemon({
+      agentClients: { ...clients, codex: recordingCodex },
+      paseoHomeRoot: root,
+      staticDir,
+      cleanup: false,
+    });
+  const connectClient = (port: number) =>
+    new DaemonClient({
+      url: `ws://127.0.0.1:${port}/ws`,
+      appVersion: "0.1.82",
+    });
+  let daemon = await startDaemon();
+  let client = connectClient(daemon.port);
+
+  try {
+    await client.connect();
+    await client.fetchAgents({ subscribe: {} });
+    const agent = await client.createAgent({
+      provider: "codex",
+      cwd,
+      title: "Archived agent",
+    });
+    await client.archiveAgent(agent.id);
+    await client.close();
+    await daemon.close();
+
+    // Simulate an archived record from before timelines were stored in SQLite.
+    rmSync(path.join(daemon.paseoHome, "paseo.db"));
+    daemon = await startDaemon();
+    client = connectClient(daemon.port);
+    await client.connect();
+    await client.fetchAgents({ subscribe: {} });
+    const timeline = await client.fetchAgentTimeline(agent.id, { limit: 5 });
+    expect(timeline.error).toBeNull();
+    const commands = await client.listCommands(agent.id);
+
+    expect(listed).toEqual([]);
+    expect(commands).toMatchObject({
+      commands: [],
+      error: `Agent not found: ${agent.id}`,
+    });
+  } finally {
+    await client.close();
+    await daemon.close();
+    rmSync(root, { recursive: true, force: true });
   }
 });
 
@@ -617,7 +713,9 @@ test("createAgent with background initialPrompt returns a running snapshot befor
 
     await new Promise((resolve) => setTimeout(resolve, 350));
 
-    const fetchedAfterCompletion = await client.fetchAgent({ agentId: agent.id });
+    const fetchedAfterCompletion = await client.fetchAgent({
+      agentId: agent.id,
+    });
     expect(fetchedAfterCompletion?.agent.status).toBe("idle");
   } finally {
     await client.close();
@@ -1116,7 +1214,12 @@ beforeAll(async () => {
   ctx = await createDaemonTestContext({
     dictationFinalTimeoutMs: 5000,
     ...(openaiApiKey
-      ? { openai: { stt: { apiKey: openaiApiKey }, tts: { apiKey: openaiApiKey } } }
+      ? {
+          openai: {
+            stt: { apiKey: openaiApiKey },
+            tts: { apiKey: openaiApiKey },
+          },
+        }
       : {}),
     ...(speechConfig ? { speech: speechConfig } : {}),
   });
@@ -1363,7 +1466,9 @@ test("resume_agent auto-unarchives archived agents", async () => {
         cwd,
       },
     });
-    const agentBeforeArchive = await ctx.client.fetchAgent({ agentId: created.id });
+    const agentBeforeArchive = await ctx.client.fetchAgent({
+      agentId: created.id,
+    });
     expect(agentBeforeArchive?.agent.persistence).toBeTruthy();
     await ctx.client.archiveAgent(created.id);
 
@@ -1583,7 +1688,10 @@ test("returns home-scoped directory suggestions", async () => {
     expect(rootBrowseResult.error).toBeNull();
     expect(rootBrowseResult.directories).toContain(rootBrowseDir);
 
-    const blankResult = await ctx.client.getDirectorySuggestions({ query: "", limit: 100 });
+    const blankResult = await ctx.client.getDirectorySuggestions({
+      query: "",
+      limit: 100,
+    });
     expect(blankResult.error).toBeNull();
     expect(blankResult.entries).toEqual([]);
 
@@ -1744,7 +1852,11 @@ test("emits disabled voice capability reasons on fresh daemon startup", async ()
     speech: {
       providers: {
         dictationStt: { provider: "local", explicit: true, enabled: false },
-        voiceTurnDetection: { provider: "local", explicit: true, enabled: false },
+        voiceTurnDetection: {
+          provider: "local",
+          explicit: true,
+          enabled: false,
+        },
         voiceStt: { provider: "local", explicit: true, enabled: false },
         voiceTts: { provider: "local", explicit: true, enabled: false },
       },
@@ -2381,7 +2493,9 @@ test("supports git and file operations", async () => {
   expect(checkoutStatus.isGit).toBe(true);
   expect(checkoutStatus.repoRoot).toContain(cwd);
 
-  const diffResult = await ctx.client.getCheckoutDiff(cwd, { mode: "uncommitted" });
+  const diffResult = await ctx.client.getCheckoutDiff(cwd, {
+    mode: "uncommitted",
+  });
   expect(diffResult.error).toBeNull();
   expect(Array.isArray(diffResult.files)).toBe(true);
   expect(diffResult.files.length).toBeGreaterThan(0);

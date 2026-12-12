@@ -4,6 +4,7 @@ import { queryClient as appQueryClient } from "@/data/query-client";
 import { useSessionStore } from "@/stores/session-store";
 import { invalidateCheckoutGitQueriesForClient } from "@/git/query-keys";
 import { i18n } from "@/i18n/i18next";
+import { normalizeWorkspacePath } from "@/utils/workspace-identity";
 
 const SUCCESS_DISPLAY_MS = 1000;
 
@@ -33,7 +34,7 @@ type CheckoutKey = string;
 type StatusMap = Partial<Record<CheckoutGitAsyncActionId, CheckoutGitActionStatus>>;
 
 function checkoutKey(serverId: string, cwd: string): CheckoutKey {
-  return `${serverId}::${cwd}`;
+  return `${serverId}::${normalizeWorkspacePath(cwd) ?? cwd}`;
 }
 
 function resolveClient(serverId: string) {
@@ -85,7 +86,10 @@ function setStatus(
 }
 
 function invalidateCheckoutGitQueries(serverId: string, cwd: string) {
-  return invalidateCheckoutGitQueriesForClient(appQueryClient, { serverId, cwd });
+  return invalidateCheckoutGitQueriesForClient(appQueryClient, {
+    serverId,
+    cwd,
+  });
 }
 
 const successTimers = new Map<string, ReturnType<typeof setTimeout>>();
@@ -317,8 +321,14 @@ export const useCheckoutGitActionsStore = create<CheckoutGitActionsStoreState>()
         // once the supported daemon floor is >= v0.2.0.
         const payload =
           rpc === "forge"
-            ? await client.checkoutForgeSetAutoMerge(cwd, { enabled: true, method })
-            : await client.checkoutGithubSetAutoMerge(cwd, { enabled: true, method });
+            ? await client.checkoutForgeSetAutoMerge(cwd, {
+                enabled: true,
+                method,
+              })
+            : await client.checkoutGithubSetAutoMerge(cwd, {
+                enabled: true,
+                method,
+              });
         if (payload.error) {
           throw new Error(payload.error.message);
         }
@@ -340,7 +350,9 @@ export const useCheckoutGitActionsStore = create<CheckoutGitActionsStoreState>()
         const payload =
           rpc === "forge"
             ? await client.checkoutForgeSetAutoMerge(cwd, { enabled: false })
-            : await client.checkoutGithubSetAutoMerge(cwd, { enabled: false });
+            : await client.checkoutGithubSetAutoMerge(cwd, {
+                enabled: false,
+              });
         if (payload.error) {
           throw new Error(payload.error.message);
         }
@@ -392,7 +404,10 @@ export const useCheckoutGitActionsStore = create<CheckoutGitActionsStoreState>()
       actionId: operation,
       run: async () => {
         const client = resolveClient(serverId);
-        const payload = await client.checkoutUpdateIndex(cwd, { operation, paths });
+        const payload = await client.checkoutUpdateIndex(cwd, {
+          operation,
+          paths,
+        });
         if (!payload.success) {
           throw new Error(payload.error?.message ?? `Failed to ${operation} changes`);
         }
