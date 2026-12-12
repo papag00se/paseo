@@ -1,12 +1,22 @@
 # Jesse's Paseo fork
 
-`papag00se/paseo` is based on upstream `getpaseo/paseo` stable `v0.18.2`. The desktop app in `~/.local/opt/paseo/app` is built from this repo's `main`. Plugins live in their own repos (listed below), not here.
+`papag00se/paseo` is based on upstream `getpaseo/paseo` stable `v0.21.1`. The desktop app in `~/.local/opt/paseo/app` is built from this repo's `main`. Plugins live in their own repos (listed below), not here.
+
+## The 0.21.1 merge (2026-12-12)
+
+Merged against the prior release, preserving fork integrations across conflicts in the server and SDK (Momentum, runtime controls, deletion, notifications and agent lookup), app (project groups, Git actions, editor menus and Markdown), CLI, protocol and stripped-down CI. The fork intentionally does not run upstream's full CI jobs; it retains SHA-pinned actions, read-only contents permissions and lockfile linting. Pi's no-timeout prompt preflight is now upstream. Per-file stage and stash actions in **All changes** remain an open follow-up: the server currently supplies per-file staged state only in Uncommitted mode.
+
+Typecheck and lint passed, as did focused server, CLI and app tests. The full format check flags pre-existing generated `.artifacts` metrics and two unchanged incident JSON files. Hub and bootstrap tests expecting closed runtimes conflict with Momentum startup backfill; a worktree timeout test conflicts with the machine's 10-second SSH timeout. These are test exceptions, not evidence those scenarios passed. All eight configured plugins were checked on an isolated 0.21.1 daemon before deployment.
+
+Omarchy moved Pi, Claude and Codex from mise to pacman (`/usr/bin/pi`, `/usr/bin/claude`, `/usr/bin/codex`); update them through `omarchy update`, never partial package upgrades. Claude and Codex also have Omarchy account dispatchers under `~/.local/state/omarchy/agent-accounts/bin`. Pi's extensions and model catalog still update separately. The OmniRoute update script is invoked with bash because it need not be executable; its upstream Docker image layout changed and the existing patches currently fail to apply, leaving the running image intact.
+
+Fork plugins must never declare an upper Paseo version bound; retain a minimum version where needed and test compatibility when upgrading.
 
 ## The 0.18.2 merge (2026-12-02)
 
 The release merge uses the previous release tag (`v0.16.2`) as its base; otherwise Git compares the two trees from an older upstream ancestor and reintroduces already resolved changes. Upstream now resolves complete agent IDs without paging; the fork also resolves names and prefixes directly before falling back to the directory. Upstream split the daemon client into a small protocol wrapper and a shared core, so the fork's Momentum, checkout and runtime controls now live in that core. Keep the SDK and server implementations together when upgrading: Agent Retention still needs the fork's `server.paseo`, `delete()` and runtime APIs.
 
-The approved local plugins are checked against an isolated 0.18.2 daemon before the live swap. Role Orchestrator runs on its own: it does not publish Juke profiles or offer Juke completion settings. Juke is not part of this deployment.
+At that release, approved local plugins were checked against an isolated 0.18.2 daemon before the live swap. Role Orchestrator runs on its own: it does not publish Juke profiles or offer Juke completion settings. Juke was not part of that deployment.
 
 Successful turns never send automatic `finished` prompts. Reciprocal watches could otherwise keep waking both agents. See [agent lifecycle](../agent-lifecycle.md) for result retrieval and the alerts that still reach callers.
 
@@ -62,7 +72,7 @@ The recipient gets a native agent message, attributed to the configured peer ser
 | File wrap toggle     | added 2026-11-01                                            | A Wrap button in the file toolbar (Source view) stores one choice for all files (`fileWrapLines`); until set, Markdown wraps and code does not.                                                                                                                                                                                                                                      |
 | Cache recovery       | `d1da0a67a`                                                 | One unreadable cached conversation no longer blocks all timeline loading; reasoning chunks merge into one Thinking card. Upstream's `syncPending` now owns rejected-write recovery; the fork's regression tests remain. See [incident](incidents/2026-10-06-cache-read-failure/ROOT-CAUSE.md).                                                                                       |
 
-List the original additions with `git log --oneline 818658520..67e0f55dd`. Compare the current fork against upstream with `git diff v0.16.2..main`.
+List the original additions with `git log --oneline 818658520..67e0f55dd`. Compare the current fork against upstream with `git diff v0.21.1..main`.
 
 ## The 0.16.2 merge (2026-11-20)
 
