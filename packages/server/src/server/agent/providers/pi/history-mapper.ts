@@ -316,7 +316,7 @@ export class PiHistoryMapper {
 
 export async function* streamPiHistory(
   provider: string,
-  messages: PiAgentMessage[],
+  messages: Iterable<PiAgentMessage> | AsyncIterable<PiAgentMessage>,
   userEntries: readonly PiCapturedUserMessageEntry[] = [],
   hooks: PiHistoryMapperHooks = {},
   // At most eight 2 MiB child files per replay; remaining cards keep their summaries.
@@ -329,7 +329,7 @@ export async function* streamPiHistory(
   // Each finished turn's metrics follow its rows, as they do live.
   const turnCompleted = (metrics: AgentMetric[]): AgentStreamEvent[] =>
     metrics.length ? [{ type: "turn_completed", provider, metrics }] : [];
-  for (const message of messages) {
+  for await (const message of messages) {
     if (signal?.aborted) return replay;
     const events = [
       ...turnCompleted(turns.observe(message)),

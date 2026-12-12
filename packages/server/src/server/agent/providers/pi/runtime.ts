@@ -1,4 +1,4 @@
-import type { PiTranscript } from "./transcript.js";
+import type { PiTranscriptStream } from "./transcript.js";
 import type {
   PiModel,
   PiPromptAck,
@@ -59,7 +59,7 @@ export interface PiRuntimeSession {
   setAutoCompaction(enabled: boolean): Promise<void>;
   abort(canRetire?: () => boolean): Promise<void>;
   getState(): Promise<PiSessionState>;
-  getHistory(): Promise<PiTranscript>;
+  getHistory(): Promise<PiTranscriptStream>;
   getAvailableModels(timeoutMs?: number | null): Promise<PiModel[]>;
   setModel(provider: string, modelId: string): Promise<PiModel>;
   setThinkingLevel(level: string): Promise<void>;

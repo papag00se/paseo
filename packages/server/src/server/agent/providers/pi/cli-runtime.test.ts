@@ -11,6 +11,7 @@ import { describe, expect, onTestFinished, test, vi } from "vitest";
 import { PiRpcAgentClient } from "./agent.js";
 import { PiCliRuntime } from "./cli-runtime.js";
 import type { PiRuntimeLaunch } from "./runtime.js";
+import type { PiTranscriptStream } from "./transcript.js";
 
 type PiChild = ChildProcessWithoutNullStreams & {
   stdin: PassThrough;
@@ -909,7 +910,7 @@ test("reads complete persisted history instead of compacted RPC context", async 
   );
   const runtime = await createRuntime(child).startSession({ cwd: root });
   try {
-    const history = await runtime.getHistory();
+    const history = await collectHistory(runtime);
     expect(history.userEntries.map((entry) => entry.id)).toEqual(["old-user", "new-user"]);
     expect(history.messages).toEqual([records[2].message, records[3].message, records[5].message]);
     expect(await readFile(file, "utf8")).toBe(contents);
@@ -923,7 +924,7 @@ test("reads complete persisted history instead of compacted RPC context", async 
       file,
       contents + '\n{"type":"custom","id":"rewind","parentId":null,"customType":"paseo_rewind"}',
     );
-    expect((await runtime.getHistory()).messages).toEqual([]);
+    expect((await collectHistory(runtime)).messages).toEqual([]);
     await writeFile(file, contents + '\n{"type":"custom","id":"bad","parentId":"missing"}');
     await expect(runtime.getHistory()).rejects.toThrow("Missing Pi transcript ancestor");
   } finally {
@@ -931,6 +932,42 @@ test("reads complete persisted history instead of compacted RPC context", async 
     await rm(root, { recursive: true, force: true });
   }
 });
+
+test("streams history rows larger than the file read buffer", async () => {
+  const root = await createHistoryTestDirectory("large-row-");
+  const file = path.join(root, "session.jsonl");
+  // Image reads keep base64 data inline; one row can span many read chunks.
+  const image = { type: "image", data: "A".repeat(3 * 1024 * 1024), mimeType: "image/png" };
+  const records = [
+    { type: "session", version: 3, id: "session" },
+    { type: "message", id: "user", parentId: null, message: { role: "user", content: "look" } },
+    {
+      type: "message",
+      id: "read",
+      parentId: "user",
+      message: { role: "toolResult", toolCallId: "call", toolName: "read", content: [image] },
+    },
+  ];
+  await writeFile(file, records.map((row) => JSON.stringify(row)).join("\r\n") + "\r\n");
+  const child = createPiChild();
+  onPiCommand(child, (command) => writePiResponse(child, command, { sessionFile: file }));
+  const runtime = await createRuntime(child).startSession({ cwd: root });
+  try {
+    const history = await collectHistory(runtime);
+    expect(history.userEntries).toEqual([{ id: "user", text: "look" }]);
+    expect(history.messages).toEqual([records[1].message, records[2].message]);
+  } finally {
+    await runtime.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+async function collectHistory(runtime: { getHistory(): Promise<PiTranscriptStream> }) {
+  const history = await runtime.getHistory();
+  const messages = [];
+  for await (const message of history.messages) messages.push(message);
+  return { messages, userEntries: history.userEntries };
+}
 
 test("permits the unpersisted empty new session but refuses a missing resumed transcript", async () => {
   const root = await createHistoryTestDirectory("empty-");
@@ -942,7 +979,7 @@ test("permits the unpersisted empty new session but refuses a missing resumed tr
   const runtime = createRuntime(child);
   const fresh = await runtime.startSession({ cwd: root });
   try {
-    expect(await fresh.getHistory()).toEqual({ messages: [], userEntries: [] });
+    expect(await collectHistory(fresh)).toEqual({ messages: [], userEntries: [] });
   } finally {
     await fresh.close();
   }
