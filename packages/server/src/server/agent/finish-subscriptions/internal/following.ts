@@ -28,6 +28,10 @@ interface Options {
   limitMs: number;
   /** Work that will start the child's next turn by itself, read when a turn ends. */
   pendingWork(): readonly PendingWork[];
+  /** Whether the child currently has an in-flight turn (including starting turns). */
+  isTurnRunning?: () => boolean;
+  /** Called once a turn completes so a subsequent turn_started resets per-turn report state. */
+  onTurnCompleted?: () => void;
   reasonFor(result: FinishObservationResult): FinishNotificationReason | undefined;
 }
 
@@ -93,7 +97,7 @@ export function createFollowing(options: Options) {
      * own ended without reporting back. Only a followed child is decided again.
      */
     recheck() {
-      if (!since) return;
+      if (!since || options.isTurnRunning?.()) return;
       stale = true;
       wake?.();
     },
@@ -103,9 +107,13 @@ export function createFollowing(options: Options) {
       const reason = options.reasonFor(outcome);
       // Permission requests are checkpoints, not terminal failures.
       if (reason)
-        return { notice: { reason, result: outcome }, done: reason !== "needs permission" };
+        return {
+          notice: { reason, result: outcome },
+          done: reason !== "needs permission",
+        };
       // Before the prompt's turn ends, a work change says nothing about its outcome.
       if (outcome.workChanged && !since) return KEEP_WATCHING;
+      if (!outcome.workChanged) options.onTurnCompleted?.();
       if (!options.pendingWork().length) return { done: true };
       if (!since) await follow();
       return KEEP_WATCHING;

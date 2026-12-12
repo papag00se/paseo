@@ -1,11 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Text, View } from "react-native";
 import { StyleSheet } from "react-native-unistyles";
-import {
-  AdaptiveModalSheet,
-  AdaptiveTextInput,
-  type SheetHeader,
-} from "@/components/adaptive-modal-sheet";
+import { AdaptiveModalSheet, type SheetHeader } from "@/components/adaptive-modal-sheet";
+import { FormTextInput } from "@/components/ui/form-field";
 import { Button } from "@/components/ui/button";
 import type { EditingTextInputHandle } from "@/components/ui/text-input";
 import type { Theme } from "@/styles/theme";
@@ -71,7 +68,9 @@ export function CommitMessageModal({
   }, [isPending, onClose]);
 
   const sheetHeader = useMemo<SheetHeader>(
-    () => ({ title: requireMessage ? "Commit staged changes" : "Commit all changes" }),
+    () => ({
+      title: requireMessage ? "Commit staged changes" : "Commit all changes",
+    }),
     [requireMessage],
   );
 
@@ -83,9 +82,10 @@ export function CommitMessageModal({
       testID="commit-message-modal"
     >
       <View style={styles.body}>
-        <AdaptiveTextInput
+        <FormTextInput
           ref={inputRef}
           initialValue=""
+          resetKey={visible ? "open" : "closed"}
           onChangeText={handleChange}
           placeholder={
             requireMessage ? "Commit message" : "Commit message (blank lets Paseo generate one)"

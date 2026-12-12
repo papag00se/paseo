@@ -18,23 +18,33 @@ function usageEnabled(persisted: PersistedConfig): boolean {
   return persisted.daemon?.usage?.enabled !== false;
 }
 
+function relayConfig(
+  persisted: PersistedConfig,
+  options: { relayEnabledFallback?: boolean },
+): MutableDaemonConfig["relay"] {
+  const relay = persisted.daemon?.relay;
+  return {
+    enabled: relay?.enabled ?? options.relayEnabledFallback ?? true,
+    requireProtectedSecurity: relay?.requireProtectedSecurity ?? true,
+  };
+}
+
 function reloadableConfig(
   persisted: PersistedConfig,
   options: { relayEnabledFallback?: boolean } = {},
 ): MutableDaemonConfig {
   const daemon = persisted.daemon ?? {};
-  const relay = daemon.relay ?? {};
   const git = daemon.git ?? {};
   const agents = persisted.agents ?? {};
   return {
-    relay: {
-      enabled: relay.enabled ?? options.relayEnabledFallback ?? true,
-    },
+    relay: relayConfig(persisted, options),
     mcp: { enabled: true, injectIntoAgents: false },
     usage: { enabled: usageEnabled(persisted) },
     browserTools: { enabled: daemon.browserTools?.enabled ?? false },
     providers: (agents.providers ?? {}) as MutableDaemonConfig["providers"],
-    metadataGeneration: { providers: agents.metadataGeneration?.providers ?? [] },
+    metadataGeneration: {
+      providers: agents.metadataGeneration?.providers ?? [],
+    },
     autoArchiveAfterMerge: daemon.autoArchiveAfterMerge ?? false,
     enableTerminalAgentHooks: daemon.enableTerminalAgentHooks ?? false,
     idleRuntimeCleanup: agents.idleRuntimeCleanup !== false,
@@ -158,8 +168,59 @@ describe("DaemonConfigStore", () => {
     await store.patch({ relay: { requireProtectedSecurity: true } });
 
     expect(changes).toEqual([true]);
-    expect(store.get().relay).toEqual({ enabled: true, requireProtectedSecurity: true });
+    expect(store.get().relay).toEqual({
+      enabled: true,
+      requireProtectedSecurity: true,
+    });
     expect(loadPersistedConfig(paseoHome).daemon?.relay?.requireProtectedSecurity).toBe(true);
+
+    await store.patch({ relay: { requireProtectedSecurity: false } });
+
+    expect(changes).toEqual([true, false]);
+    expect(store.get().relay).toEqual({
+      enabled: true,
+      requireProtectedSecurity: false,
+    });
+    expect(loadPersistedConfig(paseoHome).daemon?.relay?.requireProtectedSecurity).toBe(false);
+  });
+
+  test("reload defaults requireProtectedSecurity to true when omitted and applies explicit false", async () => {
+    const paseoHome = mkdtempSync(path.join(tmpdir(), "paseo-daemon-config-store-"));
+    tempDirs.push(paseoHome);
+    writeFileSync(
+      path.join(paseoHome, "config.json"),
+      JSON.stringify({ version: 1, daemon: { relay: { enabled: true } } }),
+    );
+    const persisted = loadPersistedConfig(paseoHome);
+    const store = new DaemonConfigStore(paseoHome, reloadableConfig(persisted), undefined, {
+      startupPersisted: persisted,
+      reloadSource: {
+        resolve: (nextPersisted) => ({
+          mutable: reloadableConfig(nextPersisted),
+          overrideControlledPaths: [],
+        }),
+      },
+    });
+    expect(store.get().relay?.requireProtectedSecurity).toBe(true);
+
+    writeFileSync(
+      path.join(paseoHome, "config.json"),
+      JSON.stringify({
+        version: 1,
+        daemon: { relay: { enabled: true, requireProtectedSecurity: false } },
+      }),
+    );
+    const optOutReload = await store.reload();
+    expect(optOutReload.appliedPaths).toContain("daemon.relay.requireProtectedSecurity");
+    expect(store.get().relay?.requireProtectedSecurity).toBe(false);
+
+    writeFileSync(
+      path.join(paseoHome, "config.json"),
+      JSON.stringify({ version: 1, daemon: { relay: { enabled: true } } }),
+    );
+    const defaultReload = await store.reload();
+    expect(defaultReload.appliedPaths).toContain("daemon.relay.requireProtectedSecurity");
+    expect(store.get().relay?.requireProtectedSecurity).toBe(true);
   });
 
   test("patch round-trips agent profiles through the strictly-parsed persisted config", async () => {
@@ -356,7 +417,12 @@ describe("DaemonConfigStore", () => {
 
       await store.patch({
         agentProfiles: [
-          { id: "p", name: "Renamed", provider: "codex", featureValues: { plan_mode: true } },
+          {
+            id: "p",
+            name: "Renamed",
+            provider: "codex",
+            featureValues: { plan_mode: true },
+          },
         ],
       });
 
@@ -373,7 +439,9 @@ describe("DaemonConfigStore", () => {
     test("keeps every option when it sends no featureValues at all", async () => {
       const { store } = storeWithProfile();
 
-      await store.patch({ agentProfiles: [{ id: "p", name: "Renamed", provider: "codex" }] });
+      await store.patch({
+        agentProfiles: [{ id: "p", name: "Renamed", provider: "codex" }],
+      });
 
       expect(store.get().agentProfiles).toEqual([
         {
@@ -390,19 +458,31 @@ describe("DaemonConfigStore", () => {
 
       await store.patch({
         agentProfiles: [
-          { id: "p", name: "P", provider: "claude", featureValues: { fast_mode: true } },
+          {
+            id: "p",
+            name: "P",
+            provider: "claude",
+            featureValues: { fast_mode: true },
+          },
         ],
       });
 
       expect(store.get().agentProfiles).toEqual([
-        { id: "p", name: "P", provider: "claude", options: { fast_mode: true } },
+        {
+          id: "p",
+          name: "P",
+          provider: "claude",
+          options: { fast_mode: true },
+        },
       ]);
     });
 
     test("drops the old provider's options when it moves the profile with no featureValues", async () => {
       const { store } = storeWithProfile();
 
-      await store.patch({ agentProfiles: [{ id: "p", name: "P", provider: "claude" }] });
+      await store.patch({
+        agentProfiles: [{ id: "p", name: "P", provider: "claude" }],
+      });
 
       expect(store.get().agentProfiles).toEqual([{ id: "p", name: "P", provider: "claude" }]);
     });
@@ -437,7 +517,12 @@ describe("DaemonConfigStore", () => {
 
       await store.patch({
         agentProfiles: [
-          { id: "p", name: "P", provider: "codex", featureValues: { fast_mode: true } },
+          {
+            id: "p",
+            name: "P",
+            provider: "codex",
+            featureValues: { fast_mode: true },
+          },
         ],
       });
 
@@ -446,7 +531,11 @@ describe("DaemonConfigStore", () => {
           id: "p",
           name: "P",
           provider: "codex",
-          options: { sandbox_mode: "read-only", plan_mode: false, service_tier: "fast" },
+          options: {
+            sandbox_mode: "read-only",
+            plan_mode: false,
+            service_tier: "fast",
+          },
         },
       ]);
     });
@@ -456,12 +545,22 @@ describe("DaemonConfigStore", () => {
 
       await store.patch({
         agentProfiles: [
-          { id: "p", name: "P", provider: "codex", featureValues: { plan_mode: null } },
+          {
+            id: "p",
+            name: "P",
+            provider: "codex",
+            featureValues: { plan_mode: null },
+          },
         ],
       });
 
       expect(store.get().agentProfiles).toEqual([
-        { id: "p", name: "P", provider: "codex", options: { sandbox_mode: "read-only" } },
+        {
+          id: "p",
+          name: "P",
+          provider: "codex",
+          options: { sandbox_mode: "read-only" },
+        },
       ]);
     });
   });
@@ -489,7 +588,12 @@ describe("DaemonConfigStore", () => {
     });
 
     expect(store.get().agentProfiles).toEqual([
-      { id: "legacy", name: "Legacy", provider: "codex", options: { service_tier: "fast" } },
+      {
+        id: "legacy",
+        name: "Legacy",
+        provider: "codex",
+        options: { service_tier: "fast" },
+      },
     ]);
   });
 
@@ -521,7 +625,12 @@ describe("DaemonConfigStore", () => {
       const store = storeWithLegacyProfiles();
 
       expect(store.get().agentProfiles).toEqual([
-        { id: "codex", name: "codex", provider: "codex", options: { service_tier: "fast" } },
+        {
+          id: "codex",
+          name: "codex",
+          provider: "codex",
+          options: { service_tier: "fast" },
+        },
         {
           id: "my-codex",
           name: "my-codex",
@@ -539,7 +648,14 @@ describe("DaemonConfigStore", () => {
       const store = storeWithLegacyProfiles();
 
       await store.patch({
-        agentProfiles: [{ id, name: id, provider: id, featureValues: { service_tier: null } }],
+        agentProfiles: [
+          {
+            id,
+            name: id,
+            provider: id,
+            featureValues: { service_tier: null },
+          },
+        ],
       });
 
       expect(store.get().agentProfiles).toEqual([{ id, name: id, provider: id }]);
@@ -551,12 +667,22 @@ describe("DaemonConfigStore", () => {
       await store.patch({
         providers: { "my-codex": { label: "Renamed" } },
         agentProfiles: [
-          { id: "p", name: "P", provider: "my-codex", featureValues: { fast_mode: false } },
+          {
+            id: "p",
+            name: "P",
+            provider: "my-codex",
+            featureValues: { fast_mode: false },
+          },
         ],
       });
 
       expect(store.get().agentProfiles).toEqual([
-        { id: "p", name: "P", provider: "my-codex", options: { service_tier: "default" } },
+        {
+          id: "p",
+          name: "P",
+          provider: "my-codex",
+          options: { service_tier: "default" },
+        },
       ]);
     });
 
@@ -566,7 +692,12 @@ describe("DaemonConfigStore", () => {
       await expect(
         store.patch({
           agentProfiles: [
-            { id: "p", name: "P", provider: "my-codex", options: { fast_mode: "false" } },
+            {
+              id: "p",
+              name: "P",
+              provider: "my-codex",
+              options: { fast_mode: "false" },
+            },
           ],
         }),
       ).rejects.toThrow(/fast_mode must be true, false or null/);
@@ -576,10 +707,17 @@ describe("DaemonConfigStore", () => {
 
     test("a malformed value in a stored profile does not stop the config from loading", () => {
       const store = storeWithLegacyProfiles([
-        { id: "p", name: "P", provider: "codex", options: { fast_mode: "false" } },
+        {
+          id: "p",
+          name: "P",
+          provider: "codex",
+          options: { fast_mode: "false" },
+        },
       ]);
 
-      expect(store.get().agentProfiles?.[0]?.options).toEqual({ fast_mode: "false" });
+      expect(store.get().agentProfiles?.[0]?.options).toEqual({
+        fast_mode: "false",
+      });
     });
   });
 
@@ -601,7 +739,9 @@ describe("DaemonConfigStore", () => {
       ],
     });
 
-    await store.patch({ agentProfiles: [{ id: "a", name: "Keep", provider: "claude" }] });
+    await store.patch({
+      agentProfiles: [{ id: "a", name: "Keep", provider: "claude" }],
+    });
 
     expect(store.get().agentProfiles).toEqual([{ id: "a", name: "Keep", provider: "claude" }]);
     expect(loadPersistedConfig(paseoHome).daemon?.agentProfiles).toHaveLength(1);
@@ -1192,7 +1332,9 @@ describe("DaemonConfigStore", () => {
       "haiku",
     ]);
 
-    const cleared = await store.patch({ providers: { pi: { shownModels: [] } } });
+    const cleared = await store.patch({
+      providers: { pi: { shownModels: [] } },
+    });
     expect(cleared.providers.pi).toEqual({ enabled: true });
     expect(loadPersistedConfig(paseoHome).agents?.providers?.pi).not.toHaveProperty("shownModels");
   });
@@ -1312,7 +1454,9 @@ describe("DaemonConfigStore", () => {
         autoArchiveAfterMerge: false,
         enableTerminalAgentHooks: false,
         appendSystemPrompt: "",
-        metadataGeneration: { providers: [{ provider: "claude", model: "haiku" }] },
+        metadataGeneration: {
+          providers: [{ provider: "claude", model: "haiku" }],
+        },
       },
       undefined,
     );
@@ -1333,7 +1477,9 @@ describe("DaemonConfigStore", () => {
         mcp: { injectIntoAgents: false },
         browserTools: { enabled: false },
         providers: {},
-        metadataGeneration: { providers: [{ provider: "claude", model: "haiku" }] },
+        metadataGeneration: {
+          providers: [{ provider: "claude", model: "haiku" }],
+        },
         autoArchiveAfterMerge: false,
         enableTerminalAgentHooks: false,
         appendSystemPrompt: "",
@@ -1386,7 +1532,9 @@ describe("DaemonConfigStore", () => {
     });
     expect(cleared.metadataGeneration).toEqual({ providers: [] });
     expect(cleared.metadataGeneration.instructions).toBeUndefined();
-    expect(loadPersistedConfig(paseoHome).agents?.metadataGeneration).toEqual({ providers: [] });
+    expect(loadPersistedConfig(paseoHome).agents?.metadataGeneration).toEqual({
+      providers: [],
+    });
   });
 
   test("patch persists the host idle runtime cleanup opt-out for the next daemon start", async () => {
@@ -1428,7 +1576,10 @@ describe("DaemonConfigStore", () => {
     await store.patch({ idleRuntimeCleanupMinutes: 20 });
     expect(loadPersistedConfig(paseoHome).agents?.idleRuntimeCleanupMinutes).toBe(20);
     expect(loadConfig(paseoHome, { env: {} }).idleRuntimeCleanupMinutes).toBe(20);
-    await store.patch({ resumeOnStartup: false, resumePrompt: "Keep going.\n" });
+    await store.patch({
+      resumeOnStartup: false,
+      resumePrompt: "Keep going.\n",
+    });
     expect(loadPersistedConfig(paseoHome).agents).toMatchObject({
       resumeOnStartup: false,
       resumePrompt: "Keep going.\n",
@@ -1503,11 +1654,15 @@ describe("DaemonConfigStore reload", () => {
     }
     const persisted = loadPersistedConfig(paseoHome);
     const relayEnabledFallback = persisted.daemon?.relay?.enabled === undefined;
-    const initialMutable = reloadableConfig(persisted, { relayEnabledFallback });
+    const initialMutable = reloadableConfig(persisted, {
+      relayEnabledFallback,
+    });
     const store = new DaemonConfigStore(paseoHome, initialMutable, undefined, {
       reloadSource: {
         resolve: (nextPersisted) => {
-          const mutable = reloadableConfig(nextPersisted, { relayEnabledFallback });
+          const mutable = reloadableConfig(nextPersisted, {
+            relayEnabledFallback,
+          });
           if (options.overrideControlledPaths?.includes("daemon.relay.enabled")) {
             mutable.relay = initialMutable.relay;
           }
@@ -1553,6 +1708,77 @@ describe("DaemonConfigStore reload", () => {
     });
   });
 
+  describe("plugin entries edited in config.json while the daemon runs", () => {
+    const other = {
+      source: "directory",
+      path: "/other",
+      enabled: true,
+    } as const;
+    const local = {
+      source: "directory",
+      path: "/local",
+      enabled: true,
+    } as const;
+
+    function disableOther(store: DaemonConfigStore) {
+      return store.patch((current) => ({
+        plugins: {
+          ...current.plugins,
+          other: { ...current.plugins.other!, enabled: false },
+        },
+      }));
+    }
+
+    function removeOther(store: DaemonConfigStore) {
+      return store.patch((current) => {
+        const { other: _removed, ...rest } = current.plugins;
+        return { plugins: rest };
+      });
+    }
+
+    test("keeps a hand-added entry on disk when another plugin changes", async () => {
+      const { paseoHome, store, persisted } = createReloadableStore({
+        initialPersisted: { version: 1, plugins: { other } },
+      });
+      writeConfig(paseoHome, { ...persisted, plugins: { other, local } });
+
+      await disableOther(store);
+
+      expect(loadPersistedConfig(paseoHome).plugins).toEqual({
+        other: { ...other, enabled: false },
+        local,
+      });
+      expect(store.get().plugins).toEqual({
+        other: { ...other, enabled: false },
+      });
+    });
+
+    test("does not write back an entry removed by hand when another plugin changes", async () => {
+      const { paseoHome, store, persisted } = createReloadableStore({
+        initialPersisted: { version: 1, plugins: { other, local } },
+      });
+      writeConfig(paseoHome, { ...persisted, plugins: { other } });
+
+      await disableOther(store);
+
+      expect(loadPersistedConfig(paseoHome).plugins).toEqual({
+        other: { ...other, enabled: false },
+      });
+    });
+
+    test("removing a plugin deletes only that entry from disk", async () => {
+      const { paseoHome, store, persisted } = createReloadableStore({
+        initialPersisted: { version: 1, plugins: { other } },
+      });
+      writeConfig(paseoHome, { ...persisted, plugins: { other, local } });
+
+      await removeOther(store);
+
+      expect(loadPersistedConfig(paseoHome).plugins).toEqual({ local });
+      expect(store.get().plugins).toEqual({});
+    });
+  });
+
   test("serializes overlapping patches before committing their combined state", async () => {
     const { paseoHome, store } = createReloadableStore();
     const first = store.patch({ appendSystemPrompt: "first" });
@@ -1589,7 +1815,10 @@ describe("DaemonConfigStore reload", () => {
       overrideControlledPaths: [],
     });
     expect(store.get().browserTools.enabled).toBe(true);
-    expect(store.get().git).toEqual({ maxProcessesPerSecond: 12, maxProcessConcurrency: 3 });
+    expect(store.get().git).toEqual({
+      maxProcessesPerSecond: 12,
+      maxProcessConcurrency: 3,
+    });
   });
 
   test("reloads idle runtime cleanup in both directions without requiring a restart", async () => {
@@ -1597,7 +1826,10 @@ describe("DaemonConfigStore reload", () => {
     const changes: unknown[] = [];
     store.onFieldChange("idleRuntimeCleanup", (value) => changes.push(value));
     for (const enabled of [false, true]) {
-      writeConfig(paseoHome, { ...persisted, agents: { idleRuntimeCleanup: enabled } });
+      writeConfig(paseoHome, {
+        ...persisted,
+        agents: { idleRuntimeCleanup: enabled },
+      });
       expect(await store.reload()).toEqual({
         appliedPaths: ["agents.idleRuntimeCleanup"],
         restartRequiredPaths: [],
@@ -1738,7 +1970,11 @@ describe("DaemonConfigStore reload", () => {
       },
       agents: {
         providers: {
-          gemini: { extends: "acp", label: "Gemini", command: ["gemini", "--acp"] },
+          gemini: {
+            extends: "acp",
+            label: "Gemini",
+            command: ["gemini", "--acp"],
+          },
         },
       },
     });
@@ -1777,12 +2013,22 @@ describe("DaemonConfigStore reload", () => {
     await store.reload();
 
     expect(store.get().agentProfiles).toEqual([
-      { id: "legacy", name: "Legacy", provider: "codex", options: { service_tier: "fast" } },
+      {
+        id: "legacy",
+        name: "Legacy",
+        provider: "codex",
+        options: { service_tier: "fast" },
+      },
     ]);
     // The app reads the profile and writes the list back on its next edit.
     await store.patch({ agentProfiles: store.get().agentProfiles });
     expect(loadPersistedConfig(paseoHome).daemon?.agentProfiles).toEqual([
-      { id: "legacy", name: "Legacy", provider: "codex", options: { service_tier: "fast" } },
+      {
+        id: "legacy",
+        name: "Legacy",
+        provider: "codex",
+        options: { service_tier: "fast" },
+      },
     ]);
   });
 
@@ -1879,7 +2125,10 @@ describe("DaemonConfigStore speech settings", () => {
     const store = new DaemonConfigStore(paseoHome, reloadableConfig(persisted), undefined, {
       speech,
       reloadSource: {
-        resolve: (next) => ({ mutable: reloadableConfig(next), overrideControlledPaths: [] }),
+        resolve: (next) => ({
+          mutable: reloadableConfig(next),
+          overrideControlledPaths: [],
+        }),
       },
     });
     return { paseoHome, store, applied, persisted };
@@ -1889,7 +2138,10 @@ describe("DaemonConfigStore speech settings", () => {
     const { paseoHome, store } = createSpeechStore({
       features: { dictation: { stt: { language: "fr" } } },
     });
-    expect(store.get().features?.dictation.stt).toEqual({ provider: "local", language: "fr" });
+    expect(store.get().features?.dictation.stt).toEqual({
+      provider: "local",
+      language: "fr",
+    });
     await store.patch({ features: { voiceMode: { enabled: true } } });
     expect(loadPersistedConfig(paseoHome).features?.dictation?.stt).toEqual({
       provider: "local",
@@ -1898,9 +2150,14 @@ describe("DaemonConfigStore speech settings", () => {
     const patched = await store.patch({
       features: { dictation: { stt: { provider: "local", language: "de" } } },
     });
-    expect(patched.features?.dictation.stt).toEqual({ provider: "local", language: "de" });
+    expect(patched.features?.dictation.stt).toEqual({
+      provider: "local",
+      language: "de",
+    });
     await store.patch({ features: { dictation: { stt: { language: null } } } });
-    expect(loadPersistedConfig(paseoHome).features?.dictation?.stt).toEqual({ provider: "local" });
+    expect(loadPersistedConfig(paseoHome).features?.dictation?.stt).toEqual({
+      provider: "local",
+    });
   });
 
   test("reports language env overrides for both local STT sites", async () => {
@@ -1920,7 +2177,9 @@ describe("DaemonConfigStore speech settings", () => {
     expect(store.get().features?.dictation.enabled).toBe(true);
     expect(store.get().features?.voiceMode.enabled).toBe(false);
 
-    const result = await store.patch({ features: { voiceMode: { enabled: true } } });
+    const result = await store.patch({
+      features: { voiceMode: { enabled: true } },
+    });
 
     expect(result.features?.voiceMode.enabled).toBe(true);
     expect(loadPersistedConfig(paseoHome).features?.voiceMode?.enabled).toBe(true);
@@ -1930,10 +2189,15 @@ describe("DaemonConfigStore speech settings", () => {
     const { paseoHome, store, applied } = createSpeechStore();
 
     const result = await store.patch({
-      features: { dictation: { stt: { provider: "openai", apiKey: " sk-test " } } },
+      features: {
+        dictation: { stt: { provider: "openai", apiKey: " sk-test " } },
+      },
     });
 
-    expect(result.features?.dictation.stt).toEqual({ provider: "openai", hasApiKey: true });
+    expect(result.features?.dictation.stt).toEqual({
+      provider: "openai",
+      hasApiKey: true,
+    });
     expect(JSON.stringify(result)).not.toContain("sk-test");
     expect(loadPersistedConfig(paseoHome).features?.dictation?.stt).toMatchObject({
       apiKey: "sk-test",
@@ -1944,10 +2208,14 @@ describe("DaemonConfigStore speech settings", () => {
   test("applies a replaced key even though the visible settings do not change", async () => {
     const { store, applied } = createSpeechStore({
       version: 1,
-      features: { dictation: { stt: { provider: "openai", apiKey: "sk-old" } } },
+      features: {
+        dictation: { stt: { provider: "openai", apiKey: "sk-old" } },
+      },
     });
 
-    await store.patch({ features: { dictation: { stt: { apiKey: "sk-new" } } } });
+    await store.patch({
+      features: { dictation: { stt: { apiKey: "sk-new" } } },
+    });
 
     expect(applied.map((next) => next.features?.dictation?.stt)).toEqual([
       { provider: "openai", apiKey: "sk-new" },
@@ -1957,12 +2225,21 @@ describe("DaemonConfigStore speech settings", () => {
   test("switching provider clears the previous provider's model", async () => {
     const { paseoHome, store } = createSpeechStore({
       version: 1,
-      features: { dictation: { stt: { provider: "local", model: "parakeet-tdt-0.6b-v3-int8" } } },
+      features: {
+        dictation: {
+          stt: { provider: "local", model: "parakeet-tdt-0.6b-v3-int8" },
+        },
+      },
     });
 
-    const result = await store.patch({ features: { dictation: { stt: { provider: "openai" } } } });
+    const result = await store.patch({
+      features: { dictation: { stt: { provider: "openai" } } },
+    });
 
-    expect(result.features?.dictation.stt).toEqual({ provider: "openai", hasApiKey: false });
+    expect(result.features?.dictation.stt).toEqual({
+      provider: "openai",
+      hasApiKey: false,
+    });
     expect(loadPersistedConfig(paseoHome).features?.dictation?.stt).toEqual({
       provider: "openai",
     });
@@ -1972,7 +2249,9 @@ describe("DaemonConfigStore speech settings", () => {
     const { paseoHome, store, applied } = createSpeechStore();
 
     await expect(
-      store.patch({ features: { voiceMode: { tts: { provider: "local", model: "nope" } } } }),
+      store.patch({
+        features: { voiceMode: { tts: { provider: "local", model: "nope" } } },
+      }),
     ).rejects.toThrow("Unknown local voice model: nope");
     expect(loadPersistedConfig(paseoHome).features?.voiceMode).toBeUndefined();
     expect(applied).toEqual([]);
@@ -1997,34 +2276,56 @@ describe("DaemonConfigStore speech settings", () => {
     await store.patch({
       features: {
         voiceMode: {
-          stt: { provider: "openai", apiKey: "secret", baseUrl: "https://site/v1", model: "first" },
+          stt: {
+            provider: "openai",
+            apiKey: "secret",
+            baseUrl: "https://site/v1",
+            model: "first",
+          },
         },
       },
     });
-    await store.patch({ features: { voiceMode: { stt: { model: "second", baseUrl: null } } } });
+    await store.patch({
+      features: { voiceMode: { stt: { model: "second", baseUrl: null } } },
+    });
     expect(loadPersistedConfig(paseoHome).features?.voiceMode?.stt).toEqual({
       provider: "openai",
       apiKey: "secret",
       model: "second",
     });
-    await store.patch({ features: { voiceMode: { stt: { provider: "openai", model: "third" } } } });
+    await store.patch({
+      features: { voiceMode: { stt: { provider: "openai", model: "third" } } },
+    });
     expect(store.get().features?.voiceMode.stt).toEqual({
       provider: "openai",
       model: "third",
       hasApiKey: true,
     });
-    await store.patch({ features: { voiceMode: { stt: { apiKey: "new-secret" } } } });
-    await store.patch({ features: { voiceMode: { stt: { provider: "local" } } } });
-    await store.patch({ features: { voiceMode: { stt: { provider: "openai" } } } });
-    expect(store.get().features?.voiceMode.stt).toEqual({ provider: "openai", hasApiKey: false });
+    await store.patch({
+      features: { voiceMode: { stt: { apiKey: "new-secret" } } },
+    });
+    await store.patch({
+      features: { voiceMode: { stt: { provider: "local" } } },
+    });
+    await store.patch({
+      features: { voiceMode: { stt: { provider: "openai" } } },
+    });
+    expect(store.get().features?.voiceMode.stt).toEqual({
+      provider: "openai",
+      hasApiKey: false,
+    });
   });
 
   test("keeps a saved OpenAI key when a full variant patch omits the write-only key", async () => {
     const { paseoHome, store } = createSpeechStore({
-      features: { voiceMode: { stt: { provider: "openai", apiKey: "saved-secret" } } },
+      features: {
+        voiceMode: { stt: { provider: "openai", apiKey: "saved-secret" } },
+      },
     });
     const result = await store.patch({
-      features: { voiceMode: { stt: { provider: "openai", model: "whisper-1" } } },
+      features: {
+        voiceMode: { stt: { provider: "openai", model: "whisper-1" } },
+      },
     });
     expect(result.features?.voiceMode.stt).toEqual({
       provider: "openai",
@@ -2041,7 +2342,9 @@ describe("DaemonConfigStore speech settings", () => {
 
   test("loads a legacy host, redacts its key and writes the normalized config after any save", async () => {
     const { paseoHome, store } = createSpeechStore({
-      providers: { openai: { apiKey: "legacy-secret", stt: { baseUrl: "https://old/v1" } } },
+      providers: {
+        openai: { apiKey: "legacy-secret", stt: { baseUrl: "https://old/v1" } },
+      },
       features: { voiceMode: { enabled: true, stt: { provider: "openai" } } },
     });
     expect(store.get().features?.voiceMode.stt).toEqual({
@@ -2058,7 +2361,11 @@ describe("DaemonConfigStore speech settings", () => {
 
   test("reports env overrides and removes fallback provenance after saving a key", async () => {
     const { store } = createSpeechStore(
-      { features: { voiceMode: { stt: { provider: "openai", model: "configured" } } } },
+      {
+        features: {
+          voiceMode: { stt: { provider: "openai", model: "configured" } },
+        },
+      },
       {
         PASEO_VOICE_STT_PROVIDER: "local",
         OPENAI_API_KEY: "env-secret",
@@ -2083,9 +2390,15 @@ describe("DaemonConfigStore speech settings", () => {
     });
     expect(other.get().features?.voiceMode.stt.hasApiKey).toBe(false);
     await other.patch({
-      features: { voiceMode: { stt: { apiKey: "saved-secret", baseUrl: "https://saved/v1" } } },
+      features: {
+        voiceMode: {
+          stt: { apiKey: "saved-secret", baseUrl: "https://saved/v1" },
+        },
+      },
     });
-    expect(other.get().envOverrides).toEqual({ "features.voiceMode.stt.model": "STT_MODEL" });
+    expect(other.get().envOverrides).toEqual({
+      "features.voiceMode.stt.model": "STT_MODEL",
+    });
     expect(JSON.stringify(other.get())).not.toContain("secret");
   });
 });
@@ -2113,6 +2426,67 @@ test("usage policy persists across restart and live reload", async () => {
     );
     await store.reload();
     expect(store.get().usage).toEqual({ enabled: true });
+  } finally {
+    rmSync(paseoHome, { recursive: true, force: true });
+  }
+});
+
+test("rejects disabling plugins while an enabled required plugin is configured", async () => {
+  const paseoHome = mkdtempSync(path.join(tmpdir(), "required-plugin-config-"));
+  try {
+    const initial = reloadableConfig({
+      pluginsEnabled: true,
+      plugins: {
+        guard: {
+          source: "directory",
+          path: "/plugins/guard",
+          enabled: true,
+          required: true,
+        },
+      },
+    });
+    const store = new DaemonConfigStore(paseoHome, initial, undefined, {
+      reloadSource: {
+        resolve: (persisted) => ({
+          mutable: reloadableConfig(persisted),
+          overrideControlledPaths: [],
+        }),
+      },
+    });
+
+    await expect(store.patch({ pluginsEnabled: false })).rejects.toThrow(
+      /Cannot disable plugins while required plugins are enabled: guard/,
+    );
+    expect(store.get().pluginsEnabled).toBe(true);
+
+    writeFileSync(
+      path.join(paseoHome, "config.json"),
+      JSON.stringify({
+        version: 1,
+        pluginsEnabled: false,
+        plugins: {
+          guard: {
+            source: "directory",
+            path: "/plugins/guard",
+            enabled: true,
+            required: true,
+          },
+        },
+      }),
+    );
+    await expect(store.reload()).rejects.toThrow(
+      /Cannot disable plugins while required plugins are enabled: guard/,
+    );
+    expect(store.get().pluginsEnabled).toBe(true);
+
+    await store.patch({
+      plugins: {
+        guard: { source: "directory", path: "/plugins/guard", enabled: true },
+      },
+    });
+    await expect(store.patch({ pluginsEnabled: false })).resolves.toMatchObject({
+      pluginsEnabled: false,
+    });
   } finally {
     rmSync(paseoHome, { recursive: true, force: true });
   }

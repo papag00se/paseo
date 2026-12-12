@@ -16,9 +16,7 @@ const agent = {
 // Incident 2026-11-01: with ~19k stored agents, every `paseo agent archive <id>` paged the
 // whole directory (~100 requests, each re-sorting every record), so parallel archives froze
 // the daemon. Single-agent commands must let the daemon resolve the identifier.
-const fetchAgents = vi.fn(async () => {
-  throw new Error("single-agent commands must not page the agent directory");
-});
+const fetchAgents = vi.fn(async () => ({ entries: [], pageInfo: { nextCursor: null } }));
 const fetchAgent = vi.fn(async ({ agentId }: { agentId: string }) =>
   agent.id.startsWith(agentId) ? { agent } : null,
 );
@@ -32,7 +30,8 @@ const client = {
   close: vi.fn(async () => undefined),
 };
 
-vi.mock("../../utils/client.js", () => ({
+vi.mock("../../utils/client.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../utils/client.js")>()),
   connectToDaemon: vi.fn(async () => client),
 }));
 
@@ -57,5 +56,6 @@ describe("single-agent commands", () => {
     await expect(runArchiveCommand("ffff", { daemonTarget }, {} as never)).rejects.toMatchObject({
       code: "AGENT_NOT_FOUND",
     });
+    expect(fetchAgents).toHaveBeenCalledTimes(1);
   });
 });

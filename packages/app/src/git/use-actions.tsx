@@ -1,5 +1,5 @@
 import { useState, useCallback, useEffect, useMemo, type ReactElement } from "react";
-import { Info } from "lucide-react-native";
+import Info from "lucide-react-native/icons/info";
 import { withUnistyles } from "react-native-unistyles";
 import AsyncStorage from "@react-native-async-storage/async-storage";
 import { z } from "zod";
@@ -12,11 +12,11 @@ import { type CheckoutStatusPayload, useCheckoutStatusQuery } from "@/git/use-st
 import { type CheckoutPrStatusPayload, useCheckoutPrStatusQuery } from "@/git/use-pr-status-query";
 import {
   buildGitActions,
-  isCurrentBranchBase,
-  canMergeIntoLocalBase,
   narrowPullRequestState,
+  readBaseBranchRelation,
   readSyncRemotes,
   readUpstreamState,
+  type BaseBranchRelation,
   type BuildGitActionsInput,
   type GitAction,
   type GitActions,
@@ -26,23 +26,24 @@ import {
 import { deriveMergeCapability } from "@/git/merge-capability";
 import { CommitMessageModal } from "@/git/commit-message-modal";
 import type { CheckoutPrMergeMethod } from "@getpaseo/protocol/messages";
-import { openExternalUrl } from "@/utils/open-external-url";
+import { openForgeUrl } from "@/git/open-forge-url";
 import { useToast } from "@/contexts/toast-context";
 import { useSessionStore, type WorkspaceDescriptor } from "@/stores/session-store";
-import {
-  useActiveWorkspaceSelection,
-  type ActiveWorkspaceSelection,
-} from "@/stores/navigation-active-workspace-store";
 import { redirectIfArchivingActiveWorkspace } from "@/utils/sidebar-workspace-archive-redirect";
+import { getFocusedWorkspaceSelection } from "@/navigation/workspace-route-navigation";
+import { selectGitActionsWorkspace } from "@/git/actions-workspace";
 import { type WorktreeArchiveWarningLabels } from "@/git/worktree-archive-warning";
 import { useWorkspaceArchive } from "@/workspace/use-workspace-archive";
-import { resolveWorkspaceMapKeyByIdentity } from "@/utils/workspace-identity";
 import { readValidatedString } from "@/storage/validated-storage";
 
 export type { GitActionId, GitAction, GitActions } from "@/git/policy";
 
-const forgeMutedColorMapping = (theme: Theme) => ({ color: theme.colors.foregroundMuted });
-const ThemedInfo = withUnistyles(Info, (theme) => ({ color: theme.colors.foreground }));
+const forgeMutedColorMapping = (theme: Theme) => ({
+  color: theme.colors.foregroundMuted,
+});
+const ThemedInfo = withUnistyles(Info, (theme) => ({
+  color: theme.colors.foreground,
+}));
 
 export function useGitActionRunner(): (action: GitAction) => void {
   const toast = useToast();
@@ -85,7 +86,7 @@ function forgeVocabulary(forge: Forge): { context: "mr" | undefined } {
 }
 
 function openURLInNewTab(url: string): void {
-  void openExternalUrl(url);
+  void openForgeUrl(url);
 }
 
 function isActionDisabled(actionsDisabled: boolean, status: CheckoutGitActionStatus): boolean {
@@ -123,10 +124,16 @@ interface DeriveGitActionsStateArgs {
   hasUncommittedChanges: boolean;
   postShipArchiveSuggested: boolean;
   isStatusLoading: boolean;
-  baseRef: string | undefined;
 }
 
-const NO_SYNC_REMOTES: SyncRemotes = { hasPullRemote: false, hasPushRemote: false };
+const NO_SYNC_REMOTES: SyncRemotes = {
+  hasPullRemote: false,
+  hasPushRemote: false,
+};
+const NOT_ON_A_BASE: BaseBranchRelation = {
+  isOnBaseBranch: false,
+  canMergeLocally: false,
+};
 
 interface DerivedGitActionsState extends SyncRemotes {
   actionsDisabled: boolean;
@@ -177,7 +184,6 @@ function deriveGitActionsState(args: DeriveGitActionsStateArgs): DerivedGitActio
     hasUncommittedChanges,
     postShipArchiveSuggested,
     isStatusLoading,
-    baseRef,
   } = args;
   const actionsDisabled = !isGit || Boolean(status?.error) || isStatusLoading;
   const isPaseoOwnedWorktree = gitStatus?.isPaseoOwnedWorktree ?? false;
@@ -189,8 +195,7 @@ function deriveGitActionsState(args: DeriveGitActionsStateArgs): DerivedGitActio
     ...(gitStatus ? readSyncRemotes(gitStatus) : NO_SYNC_REMOTES),
     upstream: gitStatus ? readUpstreamState(gitStatus) : "unknown",
     isPaseoOwnedWorktree,
-    isOnBaseBranch: isCurrentBranchBase(gitStatus?.currentBranch, baseRef),
-    canMergeLocally: canMergeIntoLocalBase(gitStatus?.currentBranch, baseRef),
+    ...(gitStatus ? readBaseBranchRelation(gitStatus) : NOT_ON_A_BASE),
     shouldPromoteArchive: computeShouldPromoteArchive({
       hasUncommittedChanges,
       postShipArchiveSuggested,
@@ -201,6 +206,8 @@ function deriveGitActionsState(args: DeriveGitActionsStateArgs): DerivedGitActio
 
 interface UseGitActionsInput {
   serverId: string;
+  /** The workspace these actions belong to; a retained, hidden workspace passes its own. */
+  workspaceId: string | null | undefined;
   cwd: string;
   icons: {
     commit: ReactElement;
@@ -225,42 +232,20 @@ interface UseGitActionsResult {
 
 interface UseWorkspaceScreenArchiveControllerInput {
   serverId: string;
-  activeWorkspaceSelection: ActiveWorkspaceSelection | null;
+  workspaceId: string | null | undefined;
   workspaceDirectory: string | null | undefined;
   branchLabel: string;
   gitStatus: CheckoutStatusPayload | null;
   t: (key: string, options?: Record<string, unknown>) => string;
 }
 
-function resolveArchiveWorkspaceDescriptor(input: {
-  workspaces: Map<string, WorkspaceDescriptor> | undefined;
-  activeWorkspaceSelection: ActiveWorkspaceSelection | null;
-  workspaceDirectory: string | null | undefined;
-}): WorkspaceDescriptor | null {
-  const activeWorkspaceKey = input.activeWorkspaceSelection
-    ? resolveWorkspaceMapKeyByIdentity({
-        workspaces: input.workspaces,
-        workspaceId: input.activeWorkspaceSelection.workspaceId,
-      })
-    : null;
-  if (activeWorkspaceKey) {
-    return input.workspaces?.get(activeWorkspaceKey) ?? null;
-  }
-  if (!input.workspaceDirectory) {
-    return null;
-  }
-  for (const candidate of input.workspaces?.values() ?? []) {
-    if (candidate.workspaceDirectory === input.workspaceDirectory) {
-      return candidate;
-    }
-  }
-  return null;
-}
-
 function resolveWorkspaceArchiveRisk(
   workspace: WorkspaceDescriptor | null,
   gitStatus: CheckoutStatusPayload | null,
-): { isDirty: boolean | null | undefined; aheadOfOrigin: number | null | undefined } {
+): {
+  isDirty: boolean | null | undefined;
+  aheadOfOrigin: number | null | undefined;
+} {
   return {
     isDirty: gitStatus?.isDirty ?? workspace?.gitRuntime?.isDirty,
     aheadOfOrigin: gitStatus?.aheadOfOrigin ?? workspace?.gitRuntime?.aheadOfOrigin,
@@ -287,23 +272,20 @@ function availableArchive(
 
 function useWorkspaceScreenArchiveController({
   serverId,
-  activeWorkspaceSelection,
+  workspaceId,
   workspaceDirectory,
   branchLabel,
   gitStatus,
   t,
 }: UseWorkspaceScreenArchiveControllerInput) {
-  const sessionWorkspaces = useSessionStore((state) => state.sessions[serverId]?.workspaces);
-  const [isHidingWorkspace, setIsHidingWorkspace] = useState(false);
-  const workspaceDescriptor = useMemo(
-    () =>
-      resolveArchiveWorkspaceDescriptor({
-        workspaces: sessionWorkspaces,
-        activeWorkspaceSelection,
-        workspaceDirectory,
-      }),
-    [activeWorkspaceSelection, sessionWorkspaces, workspaceDirectory],
+  const workspaceDescriptor = useSessionStore((state) =>
+    selectGitActionsWorkspace(state, {
+      serverId,
+      workspaceId,
+      workspaceDirectory,
+    }),
   );
+  const [isHidingWorkspace, setIsHidingWorkspace] = useState(false);
   const archiveRisk = resolveWorkspaceArchiveRisk(workspaceDescriptor, gitStatus);
 
   const controller = useWorkspaceArchive({
@@ -316,25 +298,38 @@ function useWorkspaceScreenArchiveController({
     warningLabels: getWorktreeArchiveWarningLabels(t),
     onSetHiding: setIsHidingWorkspace,
     onArchiveStarted: (archived) => {
-      redirectIfArchivingActiveWorkspace({ ...archived, activeWorkspaceSelection });
+      redirectIfArchivingActiveWorkspace({
+        ...archived,
+        activeWorkspaceSelection: getFocusedWorkspaceSelection(),
+      });
     },
   });
 
   return {
     ...controller,
-    isArchiving: workspaceDescriptor?.archivingAt != null || isHidingWorkspace,
+    isArchiving:
+      workspaceDescriptor?.archivingAt != null || isHidingWorkspace || controller.isConfirming,
+    showArchiveIndicator:
+      workspaceDescriptor?.archivingAt != null || controller.isShowingArchiveIndicator,
     canArchive: canArchiveWorkspace(workspaceDescriptor, archiveRisk),
   };
 }
 
-export function useGitActions({ serverId, cwd, icons }: UseGitActionsInput): UseGitActionsResult {
+export function useGitActions({
+  serverId,
+  workspaceId,
+  cwd,
+  icons,
+}: UseGitActionsInput): UseGitActionsResult {
   const { t } = useTranslation();
   const toast = useToast();
-  const activeWorkspaceSelection = useActiveWorkspaceSelection();
   const [postShipArchiveSuggested, setPostShipArchiveSuggested] = useState(false);
   const [shipDefault, setShipDefault] = useState<"merge" | "pr">("pr");
 
-  const { status, isLoading: isStatusLoading } = useCheckoutStatusQuery({ serverId, cwd });
+  const { status, isLoading: isStatusLoading } = useCheckoutStatusQuery({
+    serverId,
+    cwd,
+  });
   const gitStatus = status && status.isGit ? status : null;
   const isGit = Boolean(gitStatus);
   const notGit = status !== null && !status.isGit && !status.error;
@@ -502,7 +497,9 @@ export function useGitActions({ serverId, cwd, icons }: UseGitActionsInput): Use
   // Handlers
   // Electron's renderer defines window.prompt but throws when it is called, which silently
   // killed every commit. Collect the message with an in-app modal instead.
-  const [commitRequest, setCommitRequest] = useState<{ addAll: boolean } | null>(null);
+  const [commitRequest, setCommitRequest] = useState<{
+    addAll: boolean;
+  } | null>(null);
   const commit = useCallback((addAll: boolean) => {
     setCommitRequest({ addAll });
   }, []);
@@ -511,7 +508,12 @@ export function useGitActions({ serverId, cwd, icons }: UseGitActionsInput): Use
     async (message: string) => {
       const addAll = commitRequest?.addAll ?? true;
       try {
-        await runCommit({ serverId, cwd, addAll, message: message || undefined });
+        await runCommit({
+          serverId,
+          cwd,
+          addAll,
+          message: message || undefined,
+        });
         toastActionSuccess(t("workspace.git.actions.commit.success"));
       } catch (err) {
         toastActionError(err, t("workspace.git.actions.toasts.failedCommit"));
@@ -689,7 +691,7 @@ export function useGitActions({ serverId, cwd, icons }: UseGitActionsInput): Use
 
   const archiveController = useWorkspaceScreenArchiveController({
     serverId,
-    activeWorkspaceSelection,
+    workspaceId,
     workspaceDirectory: status?.cwd,
     branchLabel,
     gitStatus,
@@ -708,7 +710,6 @@ export function useGitActions({ serverId, cwd, icons }: UseGitActionsInput): Use
     hasUncommittedChanges,
     postShipArchiveSuggested,
     isStatusLoading,
-    baseRef,
   });
   const {
     actionsDisabled,
@@ -871,7 +872,7 @@ export function useGitActions({ serverId, cwd, icons }: UseGitActionsInput): Use
         },
         "archive-workspace": {
           disabled: !archiveController.canArchive || archiveController.isArchiving,
-          status: archiveController.isArchiving ? "pending" : "idle",
+          status: archiveController.showArchiveIndicator ? "pending" : "idle",
           icon: icons.archive,
           handler: handleArchiveWorkspace,
         },
@@ -924,6 +925,7 @@ export function useGitActions({ serverId, cwd, icons }: UseGitActionsInput): Use
     mergeFromBaseStatus,
     archiveController.canArchive,
     archiveController.isArchiving,
+    archiveController.showArchiveIndicator,
     handleCommit,
     handleCommitStaged,
     handleStageAll,
@@ -993,7 +995,12 @@ function translateGitAction(
     t: (key: string, options?: Record<string, unknown>) => string;
   },
 ): GitAction {
-  const labels = getTranslatedGitActionLabels(action, { baseRefLabel, hasPullRequest, forge, t });
+  const labels = getTranslatedGitActionLabels(action, {
+    baseRefLabel,
+    hasPullRequest,
+    forge,
+    t,
+  });
   return {
     ...action,
     ...labels,
@@ -1113,7 +1120,9 @@ function getTranslatedGitActionLabels(
       };
     case "merge-from-base":
       return {
-        label: t("workspace.git.actions.mergeFromBase.label", { baseRef: baseRefLabel }),
+        label: t("workspace.git.actions.mergeFromBase.label", {
+          baseRef: baseRefLabel,
+        }),
         pendingLabel: t("workspace.git.actions.mergeFromBase.pending"),
         successLabel: t("workspace.git.actions.mergeFromBase.success"),
       };
@@ -1190,7 +1199,9 @@ function translateGitActionUnavailableMessage(
   if (
     message.startsWith("Update isn't available because this branch is already up to date with ")
   ) {
-    return t("workspace.git.actions.unavailable.updateCurrent", { baseRef: baseRefLabel });
+    return t("workspace.git.actions.unavailable.updateCurrent", {
+      baseRef: baseRefLabel,
+    });
   }
   const key = keyByMessage[message];
   return key ? t(key) : message;
@@ -1205,7 +1216,9 @@ function getWorktreeArchiveWarningLabels(
     cancel: t("workspace.git.actions.archiveWarning.cancel"),
     uncommittedChanges: t("workspace.git.actions.archiveWarning.uncommittedChanges"),
     uncommittedChangesWithDiff: (diffStat) =>
-      t("workspace.git.actions.archiveWarning.uncommittedChangesWithDiff", { diffStat }),
+      t("workspace.git.actions.archiveWarning.uncommittedChangesWithDiff", {
+        diffStat,
+      }),
     addedLine: (count) =>
       t(
         count === 1

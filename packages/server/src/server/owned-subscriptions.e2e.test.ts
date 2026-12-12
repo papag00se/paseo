@@ -1,7 +1,14 @@
-import { MockLoadTestAgentClient } from "./agent/providers/mock-load-test-agent.js";
+import {
+  MockLoadTestAgentClient,
+  MockLoadTestAgentSession,
+} from "./agent/providers/mock-load-test-agent.js";
 import { createPaseoApi } from "@getpaseo/client";
 import type { AgentManager } from "./agent/agent-manager.js";
+import type { AgentStreamEvent } from "./agent/agent-sdk-types.js";
+import { AgentStorage } from "./agent/agent-storage.js";
+import { createTestLogger } from "../test-utils/test-logger.js";
 import { execFileSync } from "node:child_process";
+import { DatabaseSync } from "node:sqlite";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { expect, test } from "vitest";
@@ -92,7 +99,10 @@ class SubscriptionPeer {
 
   send(message: z.input<typeof SessionInboundMessageSchema>): void {
     this.socket.send(
-      JSON.stringify({ type: "session", message: SessionInboundMessageSchema.parse(message) }),
+      JSON.stringify({
+        type: "session",
+        message: SessionInboundMessageSchema.parse(message),
+      }),
     );
   }
 
@@ -143,8 +153,15 @@ test("a pure list reply belongs only to its source socket in a shared logical se
     peers.push(idle);
     const reader = await SubscriptionPeer.connect(daemon.port, "shared-owned-session");
     peers.push(reader);
-    await reader.request({ type: "fetch_agents_request", requestId: "reader-snapshot" });
-    await idle.request({ type: "ping", requestId: "idle-barrier", clientSentAt: 1 });
+    await reader.request({
+      type: "fetch_agents_request",
+      requestId: "reader-snapshot",
+    });
+    await idle.request({
+      type: "ping",
+      requestId: "idle-barrier",
+      clientSentAt: 1,
+    });
     expect(
       idle.frames.filter(
         (frame) => frame.type === "session" && frame.message.type === "fetch_agents_response",
@@ -156,9 +173,67 @@ test("a pure list reply belongs only to its source socket in a shared logical se
   }
 });
 
+test("another client receives metadata updates after the agent runtime closes", async () => {
+  const daemon = await createTestPaseoDaemon({ mcpEnabled: false });
+  const url = `ws://127.0.0.1:${daemon.port}/ws`;
+  const actor = new DaemonClient({ url });
+  const observer = new DaemonClient({ url });
+  try {
+    await Promise.all([actor.connect(), observer.connect()]);
+    await Promise.all([
+      actor.fetchAgents({ subscribe: {} }),
+      observer.fetchAgents({ subscribe: {} }),
+    ]);
+    const updates: SessionOutboundMessage[] = [];
+    observer.subscribeRawMessages((message) => updates.push(message));
+    const agent = await actor.createAgent({
+      provider: "codex",
+      cwd: daemon.staticDir,
+    });
+
+    const received = (title: string, sample: string) =>
+      updates.some(
+        (message) =>
+          message.type === "agent_update" &&
+          message.payload.kind === "upsert" &&
+          message.payload.agent.id === agent.id &&
+          message.payload.agent.title === title &&
+          message.payload.agent.labels.sample === sample,
+      );
+
+    await actor.updateAgent(agent.id, {
+      name: "While live",
+      labels: { sample: "live" },
+    });
+    await expect.poll(() => received("While live", "live")).toBe(true);
+
+    const manager = daemon.daemon.agentManager;
+    await manager.closeAgent(agent.id);
+    expect(manager.getAgent(agent.id)).toBeNull();
+
+    await actor.updateAgent(agent.id, {
+      name: "While closed",
+      labels: { sample: "closed" },
+    });
+    const fetched = await actor.fetchAgents();
+    expect(fetched.entries.find((entry) => entry.agent.id === agent.id)?.agent).toMatchObject({
+      title: "While closed",
+      labels: { sample: "closed" },
+    });
+    expect(manager.getAgent(agent.id)).toBeNull();
+    await expect.poll(() => received("While closed", "closed")).toBe(true);
+  } finally {
+    await Promise.all([actor.close(), observer.close()]);
+    await daemon.close();
+  }
+});
+
 test("combined filtered agent lists create independent server-owned observations", async () => {
   const daemon = await createTestPaseoDaemon({ mcpEnabled: false });
-  const admin = new DaemonClient({ url: `ws://127.0.0.1:${daemon.port}/ws`, appVersion: "0.8.0" });
+  const admin = new DaemonClient({
+    url: `ws://127.0.0.1:${daemon.port}/ws`,
+    appVersion: "0.8.0",
+  });
   let peer: SubscriptionPeer | undefined;
   try {
     await admin.connect();
@@ -169,7 +244,11 @@ test("combined filtered agent lists create independent server-owned observations
       labels: { role: "orchestrator" },
     });
     peer = await SubscriptionPeer.connect(daemon.port, "independent-agent-views");
-    await peer.request({ type: "fetch_agents_request", requestId: "all", subscribe: {} });
+    await peer.request({
+      type: "fetch_agents_request",
+      requestId: "all",
+      subscribe: {},
+    });
     await peer.request({
       type: "fetch_agents_request",
       requestId: "filtered",
@@ -186,7 +265,10 @@ test("combined filtered agent lists create independent server-owned observations
     expect(typeof all.subscriptionId).toBe("string");
     expect(typeof filtered.subscriptionId).toBe("string");
     expect(all.subscriptionId).not.toBe(filtered.subscriptionId);
-    await admin.updateAgent(agent.id, { name: "After", labels: { role: "worker" } });
+    await admin.updateAgent(agent.id, {
+      name: "After",
+      labels: { role: "worker" },
+    });
     await expect
       .poll(
         () =>
@@ -232,7 +314,10 @@ test("combined filtered agent lists create independent server-owned observations
         expect.objectContaining({
           subscriptionId: all.subscriptionId,
           kind: "upsert",
-          agent: expect.objectContaining({ id: agent.id, title: "Still observed" }),
+          agent: expect.objectContaining({
+            id: agent.id,
+            title: "Still observed",
+          }),
         }),
       ]);
   } finally {
@@ -263,7 +348,9 @@ test.each([
     try {
       await admin.connect();
       const workspace = (
-        await admin.createWorkspace({ source: { kind: "directory", path: daemon.staticDir } })
+        await admin.createWorkspace({
+          source: { kind: "directory", path: daemon.staticDir },
+        })
       ).workspace;
       if (!workspace) throw new Error("Workspace creation failed");
       const removed = await admin.createAgent({
@@ -334,7 +421,10 @@ test.each([
 
 test("workspace filters and identical queries coexist until their own release", async () => {
   const daemon = await createTestPaseoDaemon({ mcpEnabled: false });
-  const admin = new DaemonClient({ url: `ws://127.0.0.1:${daemon.port}/ws`, appVersion: "0.8.0" });
+  const admin = new DaemonClient({
+    url: `ws://127.0.0.1:${daemon.port}/ws`,
+    appVersion: "0.8.0",
+  });
   let peer: SubscriptionPeer | undefined;
   try {
     await admin.connect();
@@ -422,16 +512,28 @@ test("workspace filters and identical queries coexist until their own release", 
 
 test("label lists are pure and label observers have independent lifetimes", async () => {
   const daemon = await createTestPaseoDaemon({ mcpEnabled: false });
-  const admin = new DaemonClient({ url: `ws://127.0.0.1:${daemon.port}/ws`, appVersion: "0.8.0" });
+  const admin = new DaemonClient({
+    url: `ws://127.0.0.1:${daemon.port}/ws`,
+    appVersion: "0.8.0",
+  });
   let peer: SubscriptionPeer | undefined;
   try {
     await admin.connect();
     const workspace = (
-      await admin.createWorkspace({ source: { kind: "directory", path: daemon.staticDir } })
+      await admin.createWorkspace({
+        source: { kind: "directory", path: daemon.staticDir },
+      })
     ).workspace!;
     peer = await SubscriptionPeer.connect(daemon.port, "label-views");
-    await peer.request({ type: "workspace.label.list.request", requestId: "plain" });
-    await peer.request({ type: "workspace.label.list.request", requestId: "first", subscribe: {} });
+    await peer.request({
+      type: "workspace.label.list.request",
+      requestId: "plain",
+    });
+    await peer.request({
+      type: "workspace.label.list.request",
+      requestId: "first",
+      subscribe: {},
+    });
     await peer.request({
       type: "workspace.label.list.request",
       requestId: "second",
@@ -444,8 +546,12 @@ test("label lists are pure and label observers have independent lifetimes", asyn
     );
     expect(snapshots).toHaveLength(3);
     expect(snapshots[0]).not.toHaveProperty("subscriptionId");
-    const first = snapshots[1] as (typeof snapshots)[number] & { subscriptionId: string };
-    const second = snapshots[2] as (typeof snapshots)[number] & { subscriptionId: string };
+    const first = snapshots[1] as (typeof snapshots)[number] & {
+      subscriptionId: string;
+    };
+    const second = snapshots[2] as (typeof snapshots)[number] & {
+      subscriptionId: string;
+    };
     expect(typeof first.subscriptionId).toBe("string");
     expect(first.subscriptionId).not.toBe(second.subscriptionId);
     await peer.request({
@@ -616,7 +722,10 @@ test("checkout diff reads are snapshots and identical observers release independ
 
 test("event-category observations use independent IDs without enabling other categories", async () => {
   const daemon = await createTestPaseoDaemon({ mcpEnabled: false });
-  const admin = new DaemonClient({ url: `ws://127.0.0.1:${daemon.port}/ws`, appVersion: "0.8.0" });
+  const admin = new DaemonClient({
+    url: `ws://127.0.0.1:${daemon.port}/ws`,
+    appVersion: "0.8.0",
+  });
   let peer: SubscriptionPeer | undefined;
   try {
     await admin.connect();
@@ -648,7 +757,9 @@ test("event-category observations use independent IDs without enabling other cat
       subscriptionId: ids[0],
     });
     peer.frames.length = 0;
-    await admin.createWorkspace({ source: { kind: "directory", path: daemon.staticDir } });
+    await admin.createWorkspace({
+      source: { kind: "directory", path: daemon.staticDir },
+    });
     await expect
       .poll(
         () =>
@@ -678,7 +789,10 @@ test("event-category observations use independent IDs without enabling other cat
 
 test("timeline observers for the same agent survive an independent release", async () => {
   const daemon = await createTestPaseoDaemon({ mcpEnabled: false });
-  const admin = new DaemonClient({ url: `ws://127.0.0.1:${daemon.port}/ws`, appVersion: "0.8.0" });
+  const admin = new DaemonClient({
+    url: `ws://127.0.0.1:${daemon.port}/ws`,
+    appVersion: "0.8.0",
+  });
   let peer: SubscriptionPeer | undefined;
   try {
     await admin.connect();
@@ -747,12 +861,17 @@ test("timeline observers for the same agent survive an independent release", asy
 
 test("same-workspace terminal directory observers do not share a teardown slot", async () => {
   const daemon = await createTestPaseoDaemon({ mcpEnabled: false });
-  const admin = new DaemonClient({ url: `ws://127.0.0.1:${daemon.port}/ws`, appVersion: "0.8.0" });
+  const admin = new DaemonClient({
+    url: `ws://127.0.0.1:${daemon.port}/ws`,
+    appVersion: "0.8.0",
+  });
   let peer: SubscriptionPeer | undefined;
   try {
     await admin.connect();
     const workspace = (
-      await admin.createWorkspace({ source: { kind: "directory", path: daemon.staticDir } })
+      await admin.createWorkspace({
+        source: { kind: "directory", path: daemon.staticDir },
+      })
     ).workspace!;
     peer = await SubscriptionPeer.connect(daemon.port, "terminal-directory-observers");
     await peer.request({
@@ -837,7 +956,9 @@ test.each([false, true])(
     try {
       await admin.connect();
       const workspace = (
-        await admin.createWorkspace({ source: { kind: "directory", path: daemon.staticDir } })
+        await admin.createWorkspace({
+          source: { kind: "directory", path: daemon.staticDir },
+        })
       ).workspace!;
       const result = await admin.createTerminal(daemon.staticDir, "Output ownership", undefined, {
         workspaceId: workspace.id,
@@ -893,7 +1014,10 @@ test.each([false, true])(
         subscriptionId: ids[0],
       });
       peer.binaryFrames.length = 0;
-      admin.sendTerminalInput(result.terminal!.id, { type: "input", data: "remaining-observer\n" });
+      admin.sendTerminalInput(result.terminal!.id, {
+        type: "input",
+        data: "remaining-observer\n",
+      });
       await expect
         .poll(
           () =>
@@ -925,11 +1049,26 @@ test("a modern connection and pure reads retain no client observation producers"
   let peer: SubscriptionPeer | undefined;
   try {
     peer = await SubscriptionPeer.connect(daemon.port, "no-demand-producers");
-    await peer.request({ type: "fetch_agents_request", requestId: "plain-agents" });
-    await peer.request({ type: "fetch_workspaces_request", requestId: "plain-workspaces" });
-    await peer.request({ type: "workspace.label.list.request", requestId: "plain-labels" });
-    await peer.request({ type: "list_terminals_request", requestId: "plain-terminals" });
-    await peer.request({ type: "diagnostics.request", requestId: "producer-diagnostics" });
+    await peer.request({
+      type: "fetch_agents_request",
+      requestId: "plain-agents",
+    });
+    await peer.request({
+      type: "fetch_workspaces_request",
+      requestId: "plain-workspaces",
+    });
+    await peer.request({
+      type: "workspace.label.list.request",
+      requestId: "plain-labels",
+    });
+    await peer.request({
+      type: "list_terminals_request",
+      requestId: "plain-terminals",
+    });
+    await peer.request({
+      type: "diagnostics.request",
+      requestId: "producer-diagnostics",
+    });
     const diagnostic = peer.frames.flatMap((frame) =>
       frame.type === "session" && frame.message.type === "diagnostics.response"
         ? [frame.message.payload.diagnostic]
@@ -947,7 +1086,10 @@ test("a modern connection and pure reads retain no client observation producers"
 
 test("config changes require their own event demand and cannot escape to an idle socket", async () => {
   const daemon = await createTestPaseoDaemon({ mcpEnabled: false });
-  const admin = new DaemonClient({ url: `ws://127.0.0.1:${daemon.port}/ws`, appVersion: "0.8.0" });
+  const admin = new DaemonClient({
+    url: `ws://127.0.0.1:${daemon.port}/ws`,
+    appVersion: "0.8.0",
+  });
   const peers: SubscriptionPeer[] = [];
   try {
     await admin.connect();
@@ -990,13 +1132,22 @@ test("config changes require their own event demand and cannot escape to an idle
 
 test("a config change push carries profiles with the legacy featureValues the unchanged app reads", async () => {
   const daemon = await createTestPaseoDaemon({ mcpEnabled: false });
-  const admin = new DaemonClient({ url: `ws://127.0.0.1:${daemon.port}/ws`, appVersion: "0.8.0" });
+  const admin = new DaemonClient({
+    url: `ws://127.0.0.1:${daemon.port}/ws`,
+    appVersion: "0.8.0",
+  });
   let observer: SubscriptionPeer | undefined;
   try {
     await admin.connect();
     await admin.patchDaemonConfig({
       agentProfiles: [
-        { id: "p", name: "P", provider: "codex", options: {}, featureValues: { plan_mode: true } },
+        {
+          id: "p",
+          name: "P",
+          provider: "codex",
+          options: {},
+          featureValues: { plan_mode: true },
+        },
       ],
     });
     observer = await SubscriptionPeer.connect(daemon.port, "config-push-session");
@@ -1067,7 +1218,10 @@ test("browser capability advertisement is passive and explicit hosts own command
   const daemon = await createTestPaseoDaemon({ mcpEnabled: false });
   const peers: SubscriptionPeer[] = [];
   try {
-    const capability = { hostKind: "QA browser", supportedCommands: ["list_tabs"] };
+    const capability = {
+      hostKind: "QA browser",
+      supportedCommands: ["list_tabs"],
+    };
     const idle = await SubscriptionPeer.connect(daemon.port, "browser-host-session", {
       browser_host: capability,
     });
@@ -1108,7 +1262,10 @@ test("browser capability advertisement is passive and explicit hosts own command
     });
     expect(daemon.daemon.browserToolsBroker.getRegisteredClientCount()).toBe(0);
     expect(daemon.daemon.browserToolsBroker.getPendingRequestCount()).toBe(0);
-    await expect(pending).resolves.toMatchObject({ ok: false, error: { code: "browser_no_host" } });
+    await expect(pending).resolves.toMatchObject({
+      ok: false,
+      error: { code: "browser_no_host" },
+    });
   } finally {
     for (const peer of peers) peer.close();
     await daemon.close();
@@ -1164,8 +1321,16 @@ test("upload operations with identical request IDs belong to their source socket
       size: 5,
       modifiedAt: "2026-09-09T00:00:00Z",
     });
-    await a.request({ type: "ping", requestId: "a-upload-begun", clientSentAt: 1 });
-    await b.request({ type: "ping", requestId: "b-upload-begun", clientSentAt: 1 });
+    await a.request({
+      type: "ping",
+      requestId: "a-upload-begun",
+      clientSentAt: 1,
+    });
+    await b.request({
+      type: "ping",
+      requestId: "b-upload-begun",
+      clientSentAt: 1,
+    });
     a.upload("same-upload", "alpha", "a.txt");
     b.upload("same-upload", "bravo", "b.txt");
     const uploads = (peer: SubscriptionPeer) =>
@@ -1200,12 +1365,17 @@ test("upload operations with identical request IDs belong to their source socket
 
 test("notification ownership is separate from data demand and another socket's focus", async () => {
   const daemon = await createTestPaseoDaemon({ mcpEnabled: false });
-  const admin = new DaemonClient({ url: `ws://127.0.0.1:${daemon.port}/ws`, appVersion: "0.8.0" });
+  const admin = new DaemonClient({
+    url: `ws://127.0.0.1:${daemon.port}/ws`,
+    appVersion: "0.8.0",
+  });
   const peers: SubscriptionPeer[] = [];
   try {
     await admin.connect();
     const workspace = (
-      await admin.createWorkspace({ source: { kind: "directory", path: daemon.staticDir } })
+      await admin.createWorkspace({
+        source: { kind: "directory", path: daemon.staticDir },
+      })
     ).workspace;
     if (!workspace) throw new Error("Workspace creation failed");
     const agent = await admin.createAgent({
@@ -1247,7 +1417,11 @@ test("notification ownership is separate from data demand and another socket's f
       lastActivityAt: new Date().toISOString(),
       appVisible: true,
     });
-    await passive.request({ type: "ping", requestId: "focused-barrier", clientSentAt: 1 });
+    await passive.request({
+      type: "ping",
+      requestId: "focused-barrier",
+      clientSentAt: 1,
+    });
     observer.frames.length = 0;
     passive.frames.length = 0;
     await admin.sendMessage(agent.id, "Complete a turn");
@@ -1294,7 +1468,10 @@ test("protocol rejection is a source-only control reply on modern connections", 
       frame.type === "session" && frame.message.type === "rpc_error" ? [frame.message.payload] : [],
     );
     expect(replies).toEqual([
-      expect.objectContaining({ requestId: "invalid-query", requestType: "fetch_agents_request" }),
+      expect.objectContaining({
+        requestId: "invalid-query",
+        requestType: "fetch_agents_request",
+      }),
     ]);
     expect(idle.frames).toEqual([]);
   } finally {
@@ -1323,7 +1500,10 @@ test("dictation failure belongs only to its requesting source and releases speec
       )
       .toBe(true);
     expect(idle.frames).toEqual([]);
-    await requester.request({ type: "diagnostics.request", requestId: "speech-producers" });
+    await requester.request({
+      type: "diagnostics.request",
+      requestId: "speech-producers",
+    });
     const report = requester.frames.flatMap((frame) =>
       frame.type === "session" && frame.message.type === "diagnostics.response"
         ? [frame.message.payload.diagnostic]
@@ -1337,14 +1517,147 @@ test("dictation failure belongs only to its requesting source and releases speec
   }
 });
 
+test("a tool-only turn uses the generic finish notification", async () => {
+  const daemon = await createTestPaseoDaemon({ mcpEnabled: false });
+  const client = new DaemonClient({ url: `ws://127.0.0.1:${daemon.port}/ws` });
+  const bodies: string[] = [];
+  const unsubscribe = client.onAgentAttentionRequired((event) => {
+    if (event.reason === "finished" && event.notification) bodies.push(event.notification.body);
+  });
+
+  try {
+    await client.connect();
+    await client.observeEvents(["agent_attention_required"], {
+      notifications: true,
+    }).ready;
+    const agent = await client.createAgent({
+      provider: "claude",
+      cwd: daemon.staticDir,
+      modeId: "bypassPermissions",
+    });
+
+    await client.sendMessage(agent.id, "Respond with exactly: Previous report is ready.");
+    await expect.poll(() => bodies).toEqual(["Previous report is ready."]);
+    await client.clearAgentAttention(agent.id);
+
+    await client.sendMessage(agent.id, "Run echo hello without replying");
+    await expect.poll(() => bodies.length).toBe(2);
+    expect(bodies[1]).toBe("Finished working.");
+  } finally {
+    unsubscribe();
+    await client.close();
+    await daemon.close();
+  }
+});
+
+test("background finish notifications preview only the completed turn", async () => {
+  class BackgroundSession extends MockLoadTestAgentSession {
+    private readonly subscribers = new Set<Parameters<MockLoadTestAgentSession["subscribe"]>[0]>();
+    model: string | undefined;
+
+    override subscribe(callback: Parameters<MockLoadTestAgentSession["subscribe"]>[0]) {
+      const unsubscribe = super.subscribe(callback);
+      this.subscribers.add(callback);
+      return () => {
+        this.subscribers.delete(callback);
+        unsubscribe();
+      };
+    }
+
+    override async getRuntimeInfo() {
+      const info = await super.getRuntimeInfo();
+      return { ...info, model: this.model ?? info.model };
+    }
+
+    publish(event: AgentStreamEvent) {
+      for (const subscriber of this.subscribers) subscriber(event);
+    }
+  }
+
+  class BackgroundClient extends MockLoadTestAgentClient {
+    session!: BackgroundSession;
+
+    override async createSession(config: Parameters<MockLoadTestAgentClient["createSession"]>[0]) {
+      this.session = new BackgroundSession({
+        config,
+        sessionId: "background-notifications",
+      });
+      return this.session;
+    }
+  }
+
+  const provider = new BackgroundClient();
+  const daemon = await createTestPaseoDaemon({
+    mcpEnabled: false,
+    isDev: true,
+    agentClients: { mock: provider },
+  });
+  const client = new DaemonClient({ url: `ws://127.0.0.1:${daemon.port}/ws` });
+  const bodies: string[] = [];
+  const unsubscribe = client.onAgentAttentionRequired((event) => {
+    if (event.reason === "finished" && event.notification) bodies.push(event.notification.body);
+  });
+
+  try {
+    await client.connect();
+    await client.observeEvents(["agent_attention_required"], {
+      notifications: true,
+    }).ready;
+    const agent = await client.createAgent({
+      provider: "mock",
+      cwd: daemon.staticDir,
+    });
+
+    for (const [turnId, reply, model, expectedBody] of [
+      ["first", "Previous report is ready.", undefined, "Previous report is ready."],
+      ["silent", undefined, undefined, "Finished working."],
+      ["latest", "The new report is ready.", "changed-model", "The new report is ready."],
+    ] as const) {
+      const index = bodies.length;
+      const session = provider.session;
+      session.publish({ type: "turn_started", provider: "mock", turnId });
+      await expect
+        .poll(async () => (await client.fetchAgent(agent.id))?.agent.status)
+        .toBe("running");
+      if (reply) {
+        session.publish({
+          type: "timeline",
+          provider: "mock",
+          turnId,
+          item: { type: "assistant_message", text: reply },
+        });
+      }
+      session.model = model;
+      session.publish({
+        type: "turn_completed",
+        provider: "mock",
+        turnId,
+        usage: { inputTokens: 1, outputTokens: 1 },
+      });
+      await expect.poll(() => bodies.length).toBe(index + 1);
+      expect(bodies[index]).toBe(expectedBody);
+      await client.clearAgentAttention(agent.id);
+    }
+  } finally {
+    unsubscribe();
+    await client.close();
+    await daemon.close();
+  }
+});
+
 test("a legacy socket cannot borrow a modern sibling's directory observation", async () => {
   const daemon = await createTestPaseoDaemon({ mcpEnabled: false });
-  const admin = new DaemonClient({ url: `ws://127.0.0.1:${daemon.port}/ws`, appVersion: "0.8.0" });
+  const admin = new DaemonClient({
+    url: `ws://127.0.0.1:${daemon.port}/ws`,
+    appVersion: "0.8.0",
+  });
   const peers: SubscriptionPeer[] = [];
   try {
     await admin.connect();
     const workspace = (
-      await admin.createWorkspace({ source: { kind: "directory", path: daemon.staticDir } })
+      await admin.createWorkspace({
+        source: { kind: "directory", path: daemon.staticDir },
+      })
     ).workspace!;
     if (!workspace) throw new Error("Workspace creation failed");
     const agent = await admin.createAgent({
@@ -1395,11 +1708,17 @@ test("a legacy socket cannot borrow a modern sibling's directory observation", a
 
 test("archive and delete replies retain their historical names and reach only the requester", async () => {
   const daemon = await createTestPaseoDaemon({ mcpEnabled: false });
-  const admin = new DaemonClient({ url: `ws://127.0.0.1:${daemon.port}/ws`, appVersion: "0.8.0" });
+  const admin = new DaemonClient({
+    url: `ws://127.0.0.1:${daemon.port}/ws`,
+    appVersion: "0.8.0",
+  });
   const peers: SubscriptionPeer[] = [];
   try {
     await admin.connect();
-    const agent = await admin.createAgent({ provider: "codex", cwd: daemon.staticDir });
+    const agent = await admin.createAgent({
+      provider: "codex",
+      cwd: daemon.staticDir,
+    });
     const requester = await SubscriptionPeer.connect(daemon.port, "mutation-replies");
     const sibling = await SubscriptionPeer.connect(daemon.port, "mutation-replies");
     peers.push(requester, sibling);
@@ -1427,21 +1746,35 @@ test("archive and delete replies retain their historical names and reach only th
 test("deleting an agent removes it from every session's agent subscriptions, not only the deleter's", async () => {
   // A plugin deleting an agent must not leave the app holding a stale agent ("Agent not found").
   const daemon = await createTestPaseoDaemon({ mcpEnabled: false });
-  const admin = new DaemonClient({ url: `ws://127.0.0.1:${daemon.port}/ws`, appVersion: "0.8.0" });
+  const admin = new DaemonClient({
+    url: `ws://127.0.0.1:${daemon.port}/ws`,
+    appVersion: "0.8.0",
+  });
   const peers: SubscriptionPeer[] = [];
   try {
     await admin.connect();
-    const agent = await admin.createAgent({ provider: "codex", cwd: daemon.staticDir });
+    const agent = await admin.createAgent({
+      provider: "codex",
+      cwd: daemon.staticDir,
+    });
     const deleter = await SubscriptionPeer.connect(daemon.port, "external-delete-deleter");
     const observer = await SubscriptionPeer.connect(daemon.port, "external-delete-observer");
     peers.push(deleter, observer);
-    await observer.request({ type: "fetch_agents_request", requestId: "all", subscribe: {} });
+    await observer.request({
+      type: "fetch_agents_request",
+      requestId: "all",
+      subscribe: {},
+    });
     const [snapshot] = observer.frames.flatMap((frame) =>
       frame.type === "session" && frame.message.type === "fetch_agents_response"
         ? [frame.message.payload]
         : [],
     );
-    await deleter.request({ type: "delete_agent_request", requestId: "delete", agentId: agent.id });
+    await deleter.request({
+      type: "delete_agent_request",
+      requestId: "delete",
+      agentId: agent.id,
+    });
     await expect
       .poll(
         () =>
@@ -1463,6 +1796,45 @@ test("deleting an agent removes it from every session's agent subscriptions, not
       );
   } finally {
     for (const peer of peers) peer.close();
+    await admin.close();
+    await daemon.close();
+  }
+});
+
+test("a delete that cannot remove the agent's history fails and leaves the agent usable", async () => {
+  const daemon = await createTestPaseoDaemon({ mcpEnabled: false });
+  const admin = new DaemonClient({ url: `ws://127.0.0.1:${daemon.port}/ws` });
+  // A second connection to the daemon's database makes the history delete fail.
+  const database = new DatabaseSync(path.join(daemon.paseoHome, "paseo.db"));
+  try {
+    await admin.connect();
+    const agent = await admin.createAgent({
+      provider: "codex",
+      cwd: daemon.staticDir,
+    });
+    database.exec(`CREATE TRIGGER refuse_history_delete BEFORE DELETE ON timeline_scopes
+      BEGIN SELECT RAISE(ABORT, 'disk I/O error'); END`);
+
+    await expect(admin.deleteAgent(agent.id)).rejects.toThrow("disk I/O error");
+    const afterFailure = await admin.fetchAgents();
+    expect(afterFailure.entries.map((entry) => entry.agent.id)).toEqual([agent.id]);
+
+    await admin.updateAgent(agent.id, { name: "After the failed delete" });
+    // A fresh reader of the agent directory sees only what reached disk.
+    const stored = await new AgentStorage(
+      path.join(daemon.paseoHome, "agents"),
+      createTestLogger(),
+    ).get(agent.id);
+    expect(stored?.title).toBe("After the failed delete");
+
+    database.exec("DROP TRIGGER refuse_history_delete");
+    await admin.deleteAgent(agent.id);
+    expect((await admin.fetchAgents()).entries).toEqual([]);
+    expect(
+      database.prepare("SELECT agent_id FROM timeline_scopes WHERE agent_id = ?").all(agent.id),
+    ).toEqual([]);
+  } finally {
+    database.close();
     await admin.close();
     await daemon.close();
   }
@@ -1598,7 +1970,10 @@ test("provider child changes require explicit event ownership and leave an idle 
         frame.message.type === "session.events.set_subscription.response",
     );
     expect(response).toBeDefined();
-    const agent = await admin.createAgent({ provider: "codex", cwd: daemon.staticDir });
+    const agent = await admin.createAgent({
+      provider: "codex",
+      cwd: daemon.staticDir,
+    });
     await admin.sendMessage(agent.id, "Emit a provider child");
     await expect
       .poll(() =>
@@ -1629,7 +2004,10 @@ test("request outcomes for import and attention reach only their requesting sock
   });
   const requester = await SubscriptionPeer.connect(daemon.port, "reply-shared");
   const sibling = await SubscriptionPeer.connect(daemon.port, "reply-shared");
-  const admin = new DaemonClient({ url: `ws://127.0.0.1:${daemon.port}/ws`, appVersion: "0.8.0" });
+  const admin = new DaemonClient({
+    url: `ws://127.0.0.1:${daemon.port}/ws`,
+    appVersion: "0.8.0",
+  });
   try {
     await admin.connect();
     await requester.request({
@@ -1679,7 +2057,9 @@ test("request outcomes for import and attention reach only their requesting sock
     });
     expect(requester.frames).toContainEqual(
       expect.objectContaining({
-        message: expect.objectContaining({ type: "clear_agent_attention_response" }),
+        message: expect.objectContaining({
+          type: "clear_agent_attention_response",
+        }),
       }),
     );
     expect(sibling.frames).toEqual([]);
@@ -1701,7 +2081,10 @@ test("clearing a closed agent's attention does not resume its provider session",
   const client = new DaemonClient({ url: `ws://127.0.0.1:${daemon.port}/ws` });
   try {
     await client.connect();
-    const agent = await client.createAgent({ provider: "mock", cwd: daemon.staticDir });
+    const agent = await client.createAgent({
+      provider: "mock",
+      cwd: daemon.staticDir,
+    });
     await daemon.daemon.agentManager.closeAgent(agent.id);
     await daemon.daemon.agentManager.markAgentUnread(agent.id);
     await client.clearAgentAttention(agent.id);
@@ -1734,7 +2117,10 @@ test("clearing a closed agent's attention succeeds when its provider session is 
   const client = new DaemonClient({ url: `ws://127.0.0.1:${daemon.port}/ws` });
   try {
     await client.connect();
-    const agent = await client.createAgent({ provider: "mock", cwd: daemon.staticDir });
+    const agent = await client.createAgent({
+      provider: "mock",
+      cwd: daemon.staticDir,
+    });
     await daemon.daemon.agentManager.closeAgent(agent.id);
     await client.markWorkspaceUnread(agent.workspaceId!);
     expect((await client.fetchAgent(agent.id))?.agent.requiresAttention).toBe(true);
@@ -1761,13 +2147,17 @@ test("SDK import failure settles without waiting for the request timeout", async
   try {
     await client.connect();
     await expect(
-      client.importAgent({ provider: "codex", sessionId: "does-not-exist" }),
-    ).rejects.toThrow();
+      withTimeout(
+        client.importAgent({ provider: "codex", sessionId: "does-not-exist" }),
+        5_000,
+        "importAgent waited for the request timeout instead of settling on failure",
+      ),
+    ).rejects.toThrow("Import requires cwd from the selected provider session");
   } finally {
     await client.close();
     await daemon.close();
   }
-}, 5000);
+});
 
 test("permission outcomes and domain observations keep independent source ownership", async () => {
   const daemon = await createTestPaseoDaemon({ mcpEnabled: false });
@@ -1780,7 +2170,10 @@ test("permission outcomes and domain observations keep independent source owners
   const legacy = new DaemonClient({
     url: `ws://127.0.0.1:${daemon.port}/ws`,
     clientId: "permission-shared",
-    capabilities: { owned_subscriptions: false, explicit_event_subscriptions: false },
+    capabilities: {
+      owned_subscriptions: false,
+      explicit_event_subscriptions: false,
+    },
   });
   clients.push(legacy);
   const actor = clients[0];
@@ -1793,7 +2186,10 @@ test("permission outcomes and domain observations keep independent source owners
     }
     const owners = clients.slice(0, 3).map((client, index) => {
       const owner = client.observeEvents(["agent_permission_request", "agent_permission_resolved"]);
-      owner.subscribe({ snapshot: () => {}, update: (message) => observed[index].push(message) });
+      owner.subscribe({
+        snapshot: () => {},
+        update: (message) => observed[index].push(message),
+      });
       return owner;
     });
     await Promise.all(owners.map((owner) => owner.ready));
@@ -1873,7 +2269,11 @@ test("mark unread replies remain source-owned while directory observers receive 
     peers.push(sibling);
     const quiet = await SubscriptionPeer.connect(daemon.port, "mark-unread-shared");
     peers.push(quiet);
-    await sibling.request({ type: "fetch_agents_request", requestId: "directory", subscribe: {} });
+    await sibling.request({
+      type: "fetch_agents_request",
+      requestId: "directory",
+      subscribe: {},
+    });
     const snapshot = sibling.frames.flatMap((frame) =>
       frame.type === "session" && frame.message.type === "fetch_agents_response"
         ? [frame.message.payload]
@@ -1887,7 +2287,11 @@ test("mark unread replies remain source-owned while directory observers receive 
       requestId: "clear",
     });
     actor.frames.length = sibling.frames.length = quiet.frames.length = 0;
-    await actor.request({ type: "workspace.mark_unread.request", workspaceId, requestId: "mark" });
+    await actor.request({
+      type: "workspace.mark_unread.request",
+      workspaceId,
+      requestId: "mark",
+    });
     expect(actor.frames).toContainEqual(
       expect.objectContaining({
         message: {
@@ -1932,7 +2336,10 @@ test("mark unread replies remain source-owned while directory observers receive 
       expect.objectContaining({
         message: expect.objectContaining({
           type: "workspace.mark_unread.response",
-          payload: expect.objectContaining({ requestId: "already-unread", success: false }),
+          payload: expect.objectContaining({
+            requestId: "already-unread",
+            success: false,
+          }),
         }),
       }),
     );
@@ -1945,12 +2352,17 @@ test("mark unread replies remain source-owned while directory observers receive 
 
 test("legacy event subscribers retain notifications without the new notifications flag", async () => {
   const daemon = await createTestPaseoDaemon({ mcpEnabled: false });
-  const admin = new DaemonClient({ url: `ws://127.0.0.1:${daemon.port}/ws`, appVersion: "0.8.0" });
+  const admin = new DaemonClient({
+    url: `ws://127.0.0.1:${daemon.port}/ws`,
+    appVersion: "0.8.0",
+  });
   let legacy: SubscriptionPeer | undefined;
   try {
     await admin.connect();
     const workspace = (
-      await admin.createWorkspace({ source: { kind: "directory", path: daemon.staticDir } })
+      await admin.createWorkspace({
+        source: { kind: "directory", path: daemon.staticDir },
+      })
     ).workspace!;
     const agent = await admin.createAgent({
       provider: "codex",
@@ -1979,7 +2391,11 @@ test("legacy event subscribers retain notifications without the new notification
       lastActivityAt: new Date().toISOString(),
       appVisible: true,
     });
-    await legacy.request({ type: "ping", requestId: "barrier", clientSentAt: 1 });
+    await legacy.request({
+      type: "ping",
+      requestId: "barrier",
+      clientSentAt: 1,
+    });
     const peer = legacy;
     await admin.sendMessage(agent.id, "Finish a legacy notification turn");
     await expect
@@ -2008,7 +2424,9 @@ test("public project subscriptions request updates and release their producer de
     await client.connect();
     const updates: unknown[] = [];
     const unsubscribe = api.projects.subscribe((update) => updates.push(update));
-    await client.createWorkspace({ source: { kind: "directory", path: daemon.staticDir } });
+    await client.createWorkspace({
+      source: { kind: "directory", path: daemon.staticDir },
+    });
     await expect
       .poll(() => updates)
       .toEqual(expect.arrayContaining([expect.objectContaining({ kind: "upsert" })]));
@@ -2046,7 +2464,11 @@ test("another session lists and receives the archiving timestamp during agent te
     });
     if (!created.workspace) throw new Error(created.error ?? "Failed to create workspace");
     const workspaceId = created.workspace.id;
-    await initiator.createAgent({ provider: "codex", cwd: daemon.staticDir, workspaceId });
+    await initiator.createAgent({
+      provider: "codex",
+      cwd: daemon.staticDir,
+      workspaceId,
+    });
 
     const initial = await paseo.workspaces.list({ subscribe: {} });
     expect(initial.entries.find((entry) => entry.id === workspaceId)?.archivingAt).toBeNull();
@@ -2133,7 +2555,10 @@ test.each([
         (id) => snapshot.entries.find((entry) => entry.agent.id === id)!.agent.workspaceId!,
       );
       expect(new Set(workspaceIds).size).toBe(agentIds.length);
-      await unreadObserver.fetchAgents({ filter: { requiresAttention: true }, subscribe: {} });
+      await unreadObserver.fetchAgents({
+        filter: { requiresAttention: true },
+        subscribe: {},
+      });
       actor.subscribeRawMessages((message) => responses.push(message));
       observer.subscribeRawMessages((message) => updates.push(message));
       unreadObserver.subscribeRawMessages((message) => unreadUpdates.push(message));

@@ -130,6 +130,7 @@ export function useFileLink(source: AssistantFileLinkSource): UseFileLinkResult 
         context,
         queryClient,
         formatNoFileFoundMessage: (token) => t("common.errors.noFileFound", { token }),
+        openFailedMessage: t("workspace.linkActions.openFailed"),
       });
     },
   );
@@ -173,7 +174,15 @@ export function useFileLink(source: AssistantFileLinkSource): UseFileLinkResult 
 
   const tooltipPath = target ? formatFileLinkTooltipPath({ target, workspaceRoot }) : null;
   return useMemo(
-    () => ({ target, tooltipPath, onHoverIn, onPress, onOpenInEditor, onOpenParentInEditor, open }),
+    () => ({
+      target,
+      tooltipPath,
+      onHoverIn,
+      onPress,
+      onOpenInEditor,
+      onOpenParentInEditor,
+      open,
+    }),
     [target, tooltipPath, onHoverIn, onOpenInEditor, onOpenParentInEditor, onPress, open],
   );
 }
@@ -222,7 +231,10 @@ function inspectAssistantFileLink(input: {
   formatNoFileFoundMessage: (token: string) => string;
 }): AssistantFileLinkInspection | null {
   const { serverId, workspaceRoot, relativePathBase, client } = input.context.configRef.current;
-  const resolution = classifyForResolution(input.source, { workspaceRoot, relativePathBase });
+  const resolution = classifyForResolution(input.source, {
+    workspaceRoot,
+    relativePathBase,
+  });
   if (resolution.kind === "resolved" && resolution.value.kind !== "file") {
     return resolution.value.kind === "external" ? { kind: "url", url: resolution.value.url } : null;
   }
@@ -296,7 +308,11 @@ function fetchLookup(input: {
 }): Promise<InlinePathTarget> {
   const { resolution, serverId, workspaceRoot } = input;
   return input.queryClient.fetchQuery({
-    queryKey: assistantFileLinkQueryKey({ serverId, workspaceRoot, resolution }),
+    queryKey: assistantFileLinkQueryKey({
+      serverId,
+      workspaceRoot,
+      resolution,
+    }),
     queryFn: () =>
       fetchDaemonResolution({
         ambiguousQuery: resolution.ambiguousQuery,
@@ -316,6 +332,7 @@ function openAssistantFileLink(input: {
   context: AssistantFileLinkResolverContextValue;
   queryClient: ReturnType<typeof useQueryClient>;
   formatNoFileFoundMessage: (token: string) => string;
+  openFailedMessage: string;
 }): void {
   const capturedConfig = input.context.configRef.current;
   const capturedResolution = classifyForResolution(input.source, {
@@ -330,6 +347,7 @@ function openAssistantFileLink(input: {
       capturedServerId: capturedConfig.serverId,
       capturedWorkspaceRoot: capturedConfig.workspaceRoot,
       context: input.context,
+      openFailedMessage: input.openFailedMessage,
     });
     return;
   }
@@ -412,6 +430,7 @@ async function dispatchResolvedLink(input: {
   capturedServerId?: string;
   capturedWorkspaceRoot?: string;
   context: AssistantFileLinkResolverContextValue;
+  openFailedMessage: string;
 }) {
   const { value } = input.resolution;
   if (value.kind === "file") {
@@ -430,6 +449,7 @@ async function dispatchResolvedLink(input: {
       capturedServerId: input.capturedServerId,
       capturedWorkspaceRoot: input.capturedWorkspaceRoot,
       context: input.context,
+      openFailedMessage: input.openFailedMessage,
     });
   }
 }
@@ -464,6 +484,7 @@ async function dispatchExternalUrl(input: {
   capturedServerId?: string;
   capturedWorkspaceRoot?: string;
   context: AssistantFileLinkResolverContextValue;
+  openFailedMessage: string;
 }) {
   const current = input.context.configRef.current;
   if (
@@ -475,12 +496,20 @@ async function dispatchExternalUrl(input: {
   if (
     current.onOpenBrowserUrl &&
     current.serverId &&
-    shouldRouteWorkspaceUrlToProxiedBrowser({ serverId: current.serverId, url: input.url })
+    shouldRouteWorkspaceUrlToProxiedBrowser({
+      serverId: current.serverId,
+      url: input.url,
+    })
   ) {
     current.onOpenBrowserUrl(input.url);
     return;
   }
-  await openExternalUrl(input.url);
+  try {
+    await openExternalUrl(input.url);
+  } catch (error) {
+    console.warn("[AssistantFileLink] Failed to open external URL", error);
+    current.toast?.show(input.openFailedMessage, { variant: "error" });
+  }
 }
 
 async function dispatchUnresolvedError(input: {

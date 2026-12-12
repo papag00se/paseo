@@ -412,8 +412,8 @@ const styles = StyleSheet.create((theme) => ({
     paddingLeft: theme.spacing[3],
     paddingRight: WORKSPACE_PANE_TRAILING_GLYPH_RAIL,
   },
-  documentActive: { backgroundColor: theme.colors.surface1 },
-  documentPressFeedback: { backgroundColor: theme.colors.surface1 },
+  documentActive: { backgroundColor: theme.colors.surfaceHover },
+  documentPressFeedback: { backgroundColor: theme.colors.surfaceSelected },
   canvasInteraction: {
     backgroundColor: "transparent",
     borderColor: "transparent",
@@ -461,5 +461,8 @@ const styles = StyleSheet.create((theme) => ({
     userSelect: "none",
   },
   directorySpacer: { flex: 1, minWidth: 0 },
-  tooltip: { color: theme.colors.popoverForeground, fontSize: theme.fontSize.base },
+  tooltip: {
+    color: theme.colors.popoverForeground,
+    fontSize: theme.fontSize.base,
+  },
 }));

@@ -95,7 +95,10 @@ describe("checkout-git-actions-store", () => {
   });
 
   it("stages selected paths through the checkout index RPC", async () => {
-    const checkoutUpdateIndex = vi.fn(async () => ({ success: true, error: null }));
+    const checkoutUpdateIndex = vi.fn(async () => ({
+      success: true,
+      error: null,
+    }));
     const client = { checkoutUpdateIndex };
     useSessionStore.setState((state) => ({
       ...state,
@@ -116,6 +119,33 @@ describe("checkout-git-actions-store", () => {
       operation: "stage",
       paths: ["src/a.ts"],
     });
+  });
+
+  it("shares pending state and de-dupes in-flight calls across Windows path spellings", async () => {
+    const deferred = createDeferred<unknown>();
+    const client = {
+      checkoutRefresh: vi.fn(() => deferred.promise),
+    };
+
+    useSessionStore.setState((state) => ({
+      ...state,
+      sessions: {
+        ...state.sessions,
+        [serverId]: { client } as unknown as (typeof state.sessions)[string],
+      },
+    }));
+
+    const store = useCheckoutGitActionsStore.getState();
+    const first = store.refresh({ serverId, cwd: "f:\\repo" });
+    const second = store.refresh({ serverId, cwd: "F:/repo/" });
+
+    expect(store.getStatus({ serverId, cwd: "F:/repo", actionId: "refresh" })).toBe("pending");
+    expect(client.checkoutRefresh).toHaveBeenCalledTimes(1);
+
+    deferred.resolve({});
+    await Promise.all([first, second]);
+
+    expect(store.getStatus({ serverId, cwd: "F:\\repo\\", actionId: "refresh" })).toBe("success");
   });
 
   it("runs pull then push sequentially for pull-and-push", async () => {
@@ -148,7 +178,9 @@ describe("checkout-git-actions-store", () => {
 
   it("does not push when pull fails for pull-and-push", async () => {
     const client = {
-      checkoutPull: vi.fn(async () => ({ error: { message: "pull conflict" } })),
+      checkoutPull: vi.fn(async () => ({
+        error: { message: "pull conflict" },
+      })),
       checkoutPush: vi.fn(async () => ({})),
     };
     useSessionStore.setState((state) => ({
@@ -170,7 +202,9 @@ describe("checkout-git-actions-store", () => {
   it("surfaces push errors from pull-and-push after a successful pull", async () => {
     const client = {
       checkoutPull: vi.fn(async () => ({})),
-      checkoutPush: vi.fn(async () => ({ error: { message: "push rejected" } })),
+      checkoutPush: vi.fn(async () => ({
+        error: { message: "push rejected" },
+      })),
     };
     useSessionStore.setState((state) => ({
       ...state,
@@ -210,7 +244,9 @@ describe("checkout-git-actions-store", () => {
 
   it("surfaces a refresh error and returns to idle", async () => {
     const client = {
-      checkoutRefresh: vi.fn(async () => ({ error: { message: "not a git repository" } })),
+      checkoutRefresh: vi.fn(async () => ({
+        error: { message: "not a git repository" },
+      })),
     };
     useSessionStore.setState((state) => ({
       ...state,
@@ -229,7 +265,10 @@ describe("checkout-git-actions-store", () => {
   });
 
   it("discards selected paths through the shared checkout action workflow", async () => {
-    const checkoutDiscardChanges = vi.fn(async () => ({ success: true, error: null }));
+    const checkoutDiscardChanges = vi.fn(async () => ({
+      success: true,
+      error: null,
+    }));
     const client = { checkoutDiscardChanges };
     useSessionStore.setState((state) => ({
       ...state,

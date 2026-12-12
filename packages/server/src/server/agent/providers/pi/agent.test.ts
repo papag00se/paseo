@@ -16,7 +16,7 @@ import path from "node:path";
 import pino from "pino";
 import { setImmediate as waitForImmediate } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
-import { describe, expect, onTestFinished, test } from "vitest";
+import { describe, expect, onTestFinished, test, vi } from "vitest";
 
 import type { AgentSession, AgentSessionConfig, AgentStreamEvent } from "../../agent-sdk-types.js";
 import { PiProviderOptionsSchema, PiRpcAgentClient, PiRpcAgentSession } from "./agent.js";
@@ -143,7 +143,12 @@ function piUserEntry(input: { id: string; parentId: string | null; text: string 
 }
 
 function piAssistantEntry(id: string, parentId: string): PiSessionEntry {
-  return { type: "message", id, parentId, message: { role: "assistant", content: [] } };
+  return {
+    type: "message",
+    id,
+    parentId,
+    message: { role: "assistant", content: [] },
+  };
 }
 
 function parseEntryCapture(notification: string): unknown {
@@ -204,10 +209,44 @@ async function createSession(
   events: SessionEvents;
 }> {
   const client = createClient(pi, usagePollScheduler);
-  const session = (await client.createSession(createConfig())) as PiRpcAgentSession;
+  const session = (await client.createSession(createConfig(), {
+    approveProjectResources: true,
+  })) as PiRpcAgentSession;
   const events = new SessionEvents(session);
   return { pi, session, events };
 }
+
+test("puts the MCP server and tool on a live proxy call's timeline row", async () => {
+  const pi = new FakePi();
+  const session = await createClient(pi).createSession(
+    createConfig({
+      mcpServers: { test_mcp: { type: "stdio", command: "node" } },
+    }),
+    { approveProjectResources: true },
+  );
+  onTestFinished(() => session.close());
+  const events: AgentStreamEvent[] = [];
+  session.subscribe((event) => events.push(event));
+
+  pi.latestSession().emit({
+    type: "tool_execution_start",
+    toolCallId: "tool-1",
+    toolName: "mcp",
+    args: { tool: "test_mcp_echo_ping" },
+  });
+
+  await vi.waitFor(() =>
+    expect(events).toContainEqual(
+      expect.objectContaining({
+        type: "timeline",
+        item: expect.objectContaining({
+          name: "test_mcp.echo_ping",
+          mcp: { server: "test_mcp", tool: "echo_ping" },
+        }),
+      }),
+    ),
+  );
+});
 
 test("forwards launch-context env to the Pi process launch", async () => {
   const pi = new FakePi();
@@ -225,15 +264,42 @@ test("forwards launch-context env to the Pi process launch", async () => {
   await session.close();
 });
 
+test("approves project-local Pi resources for trusted interactive sessions", async () => {
+  const pi = new FakePi();
+  const client = createClient(pi);
+  const session = await client.createSession(createConfig(), {
+    approveProjectResources: true,
+  });
+
+  expect(pi.recordedLaunches[0]?.argv).toContain("--approve");
+
+  await session.close();
+});
+
+test("does not approve project-local Pi resources for untrusted interactive sessions", async () => {
+  const pi = new FakePi();
+  const client = createClient(pi);
+  const session = await client.createSession(createConfig(), {
+    approveProjectResources: false,
+  });
+
+  expect(pi.recordedLaunches[0]?.argv).not.toContain("--approve");
+
+  await session.close();
+});
+
 test("starts internal Pi agents without persisting a native session", async () => {
   const pi = new FakePi();
   const client = createClient(pi);
-  const session = await client.createSession(createConfig({ internal: true }));
+  const session = await client.createSession(createConfig({ internal: true }), {
+    approveProjectResources: true,
+  });
 
   expect(pi.recordedLaunches[0]).toMatchObject({
     noSession: true,
     argv: expect.arrayContaining(["--no-session"]),
   });
+  expect(pi.recordedLaunches[0]?.argv).not.toContain("--approve");
 
   await session.close();
 });
@@ -265,7 +331,9 @@ test("lets Pi choose the thinking level when none is requested", async () => {
   expect(pi.recordedLaunches[0]?.thinkingOptionId).toBeUndefined();
   expect(pi.recordedLaunches[0]?.argv).not.toContain("--thinking");
   expect(session.describePersistence()?.metadata?.thinkingOptionId).toBe("max");
-  await expect(session.getRuntimeInfo()).resolves.toMatchObject({ thinkingOptionId: "max" });
+  await expect(session.getRuntimeInfo()).resolves.toMatchObject({
+    thinkingOptionId: "max",
+  });
 });
 
 test.each([
@@ -283,13 +351,18 @@ test.each([
       };
     });
     const session = await createClient(pi).createSession(
-      createConfig({ model: "kimi-coding/kimi-k3", thinkingOptionId: requested }),
+      createConfig({
+        model: "kimi-coding/kimi-k3",
+        thinkingOptionId: requested,
+      }),
     );
     onTestFinished(() => session.close());
 
     expect(pi.recordedLaunches[0]?.thinkingOptionId).toBe(requested);
     expect(session.describePersistence()?.metadata?.thinkingOptionId).toBe(effective);
-    await expect(session.getRuntimeInfo()).resolves.toMatchObject({ thinkingOptionId: effective });
+    await expect(session.getRuntimeInfo()).resolves.toMatchObject({
+      thinkingOptionId: effective,
+    });
   },
 );
 
@@ -503,7 +576,9 @@ describe("PiRpcAgentSession", () => {
           {
             id: "child-test",
             createSession: () => ({
-              mapToolCall: () => ({ childSessions: [{ id: "child-1", file: "unused" }] }),
+              mapToolCall: () => ({
+                childSessions: [{ id: "child-1", file: "unused" }],
+              }),
             }),
           },
         ],
@@ -523,6 +598,195 @@ describe("PiRpcAgentSession", () => {
     });
     await expect(session.close()).resolves.toBeUndefined();
   });
+  test("answers a Pi select with selectedActionId when it names an offered label", async () => {
+    const { pi, session } = await createSession();
+    const fakeSession = pi.latestSession();
+
+    await session.startTurn("ask");
+    fakeSession.emit({
+      type: "extension_ui_request",
+      id: "ui-1",
+      method: "select",
+      title: "Allow bash?",
+      options: ["Yes", "No"],
+    });
+
+    await session.respondToPermission("ui-1", {
+      behavior: "allow",
+      selectedActionId: "Yes",
+    });
+
+    expect(fakeSession.extensionUiResponses).toEqual([{ id: "ui-1", response: { value: "Yes" } }]);
+    expect(session.getPendingPermissions()).toEqual([]);
+  });
+
+  test("answers a Pi confirm approved by selectedActionId as confirmed", async () => {
+    const { pi, session } = await createSession();
+    const fakeSession = pi.latestSession();
+
+    await session.startTurn("ask");
+    fakeSession.emit({
+      type: "extension_ui_request",
+      id: "ui-1",
+      method: "confirm",
+      title: "Authorize",
+      message: "Run it?",
+    });
+
+    await session.respondToPermission("ui-1", {
+      behavior: "allow",
+      selectedActionId: "Yes",
+    });
+
+    expect(fakeSession.extensionUiResponses).toEqual([
+      { id: "ui-1", response: { confirmed: true } },
+    ]);
+  });
+
+  test("rejects an undeliverable Pi allow and keeps the request pending for a corrected retry", async () => {
+    const { pi, session } = await createSession();
+    const fakeSession = pi.latestSession();
+
+    await session.startTurn("ask");
+    fakeSession.emit({
+      type: "extension_ui_request",
+      id: "ui-1",
+      method: "select",
+      title: "Allow bash?",
+      options: ["Yes", "No"],
+    });
+
+    await expect(
+      session.respondToPermission("ui-1", {
+        behavior: "allow",
+        selectedActionId: "Sure",
+      }),
+    ).rejects.toThrow(/"Yes", "No"/);
+    await expect(session.respondToPermission("ui-1", { behavior: "allow" })).rejects.toThrow(
+      /must name the option/,
+    );
+    expect(fakeSession.extensionUiResponses).toEqual([]);
+    expect(session.getPendingPermissions()).toHaveLength(1);
+
+    await session.respondToPermission("ui-1", {
+      behavior: "allow",
+      selectedActionId: "Yes",
+    });
+    expect(fakeSession.extensionUiResponses).toEqual([{ id: "ui-1", response: { value: "Yes" } }]);
+  });
+
+  test("never answers a free-text Pi input with a generic selectedActionId", async () => {
+    const { pi, session } = await createSession();
+    const fakeSession = pi.latestSession();
+
+    await session.startTurn("ask");
+    fakeSession.emit({
+      type: "extension_ui_request",
+      id: "ui-1",
+      method: "input",
+      title: "Name?",
+    });
+
+    await expect(
+      session.respondToPermission("ui-1", {
+        behavior: "allow",
+        selectedActionId: "Yes",
+      }),
+    ).rejects.toThrow(/updatedInput\.answers/);
+    expect(fakeSession.extensionUiResponses).toEqual([]);
+    expect(session.getPendingPermissions()).toHaveLength(1);
+  });
+
+  test("prefers updatedInput.answers over selectedActionId and maps a confirm No", async () => {
+    const { pi, session } = await createSession();
+    const fakeSession = pi.latestSession();
+
+    await session.startTurn("ask");
+    fakeSession.emit({
+      type: "extension_ui_request",
+      id: "ui-1",
+      method: "select",
+      title: "Pick",
+      options: ["A", "B"],
+    });
+    fakeSession.emit({
+      type: "extension_ui_request",
+      id: "ui-2",
+      method: "confirm",
+      title: "Authorize",
+    });
+
+    await session.respondToPermission("ui-1", {
+      behavior: "allow",
+      selectedActionId: "A",
+      updatedInput: { answers: { Response: "B" } },
+    });
+    await session.respondToPermission("ui-2", {
+      behavior: "allow",
+      selectedActionId: "No",
+    });
+
+    expect(fakeSession.extensionUiResponses).toEqual([
+      { id: "ui-1", response: { value: "B" } },
+      { id: "ui-2", response: { confirmed: false } },
+    ]);
+  });
+
+  test("quotes and caps what a rejected Pi allow echoes back", async () => {
+    const { pi, session } = await createSession();
+    const fakeSession = pi.latestSession();
+    const options = Array.from({ length: 25 }, (_, index) => `Option ${index}`);
+    options[0] = "Yes', 'No\u001b[31m";
+
+    await session.startTurn("ask");
+    fakeSession.emit({
+      type: "extension_ui_request",
+      id: "ui-1",
+      method: "select",
+      title: "Pick",
+      options,
+    });
+
+    const error = await session
+      .respondToPermission("ui-1", {
+        behavior: "allow",
+        selectedActionId: "x".repeat(500),
+      })
+      .catch((caught: unknown) => caught as Error);
+
+    expect(error).toBeInstanceOf(Error);
+    const message = (error as Error).message;
+    expect(message).toContain("\"Yes', 'No\\u001b[31m\"");
+    expect(message).not.toContain("\u001b");
+    expect(message).toContain("and 5 more");
+    expect(message).not.toContain("x".repeat(100));
+    expect(message).toContain(`--input '{"answers":{"Response":"<answer>"}}'`);
+  });
+
+  test("caps each echoed option label length in a rejected Pi allow error", async () => {
+    const { pi, session } = await createSession();
+    const fakeSession = pi.latestSession();
+
+    await session.startTurn("ask");
+    fakeSession.emit({
+      type: "extension_ui_request",
+      id: "ui-long-label",
+      method: "select",
+      title: "Pick",
+      options: ["y".repeat(500), "Short"],
+    });
+
+    const error = await session
+      .respondToPermission("ui-long-label", { behavior: "allow" })
+      .catch((caught: unknown) => caught as Error);
+
+    expect(error).toBeInstanceOf(Error);
+    const message = (error as Error).message;
+    expect(message).toContain(`"${"y".repeat(80)}"...`);
+    expect(message).not.toContain("y".repeat(100));
+    expect(message).toContain('"Short"');
+  });
+
   test("bridges Pi RPC select extension UI requests through question permissions", async () => {
     const { pi, session, events } = await createSession();
     const fakeSession = pi.latestSession();
@@ -775,7 +1039,11 @@ describe("PiRpcAgentSession", () => {
     expect(fakeSession.canceledExtensionUiRequests).toEqual([]);
     expect(events.timelineItems()).toEqual([
       { type: "notification", level: "info", message: "Search finished" },
-      { type: "notification", level: "warning", message: "Command blocked by user" },
+      {
+        type: "notification",
+        level: "warning",
+        message: "Command blocked by user",
+      },
       { type: "notification", level: "info", message: "no type" },
     ]);
 
@@ -860,7 +1128,12 @@ describe("PiRpcAgentSession", () => {
         callId: "tool-1",
         name: "bash",
         status: "completed",
-        detail: { type: "shell", command: "echo hi", output: "hi\n", exitCode: 0 },
+        detail: {
+          type: "shell",
+          command: "echo hi",
+          output: "hi\n",
+          exitCode: 0,
+        },
         error: null,
       },
     ]);
@@ -907,7 +1180,11 @@ describe("PiRpcAgentSession", () => {
     });
     fakeSession.emit({
       type: "message_update",
-      message: { role: "assistant", content: [], responseId: "late-response-id" },
+      message: {
+        role: "assistant",
+        content: [],
+        responseId: "late-response-id",
+      },
       assistantMessageEvent: { type: "text_delta", delta: "hello" },
     });
 
@@ -999,7 +1276,11 @@ describe("PiRpcAgentSession", () => {
     });
     fakeSession.emit({
       type: "message_update",
-      assistantMessageEvent: { type: "thinking_delta", contentIndex: 0, delta: "verify" },
+      assistantMessageEvent: {
+        type: "thinking_delta",
+        contentIndex: 0,
+        delta: "verify",
+      },
     });
     fakeSession.emit({
       type: "message_update",
@@ -1007,11 +1288,19 @@ describe("PiRpcAgentSession", () => {
     });
     fakeSession.emit({
       type: "message_update",
-      assistantMessageEvent: { type: "text_delta", contentIndex: 1, delta: "Answer" },
+      assistantMessageEvent: {
+        type: "text_delta",
+        contentIndex: 1,
+        delta: "Answer",
+      },
     });
     fakeSession.emit({
       type: "message_update",
-      assistantMessageEvent: { type: "thinking_delta", contentIndex: 0, delta: "." },
+      assistantMessageEvent: {
+        type: "thinking_delta",
+        contentIndex: 0,
+        delta: ".",
+      },
     });
     fakeSession.emit({
       type: "message_update",
@@ -1019,7 +1308,11 @@ describe("PiRpcAgentSession", () => {
     });
     fakeSession.emit({
       type: "message_update",
-      assistantMessageEvent: { type: "text_delta", contentIndex: 1, delta: " complete." },
+      assistantMessageEvent: {
+        type: "text_delta",
+        contentIndex: 1,
+        delta: " complete.",
+      },
     });
     fakeSession.emit({
       type: "message_update",
@@ -1030,7 +1323,11 @@ describe("PiRpcAgentSession", () => {
       { type: "reasoning", text: "verify" },
       { type: "reasoning", text: "." },
       { type: "assistant_message", text: "Answer", messageId: "response-1" },
-      { type: "assistant_message", text: " complete.", messageId: "response-1" },
+      {
+        type: "assistant_message",
+        text: " complete.",
+        messageId: "response-1",
+      },
     ]);
   });
 
@@ -1117,11 +1414,19 @@ describe("PiRpcAgentSession", () => {
     });
     fakeSession.emit({
       type: "message_update",
-      assistantMessageEvent: { type: "thinking_delta", contentIndex: 0, delta: "think" },
+      assistantMessageEvent: {
+        type: "thinking_delta",
+        contentIndex: 0,
+        delta: "think",
+      },
     });
     fakeSession.emit({
       type: "message_update",
-      assistantMessageEvent: { type: "text_delta", contentIndex: 1, delta: "answer" },
+      assistantMessageEvent: {
+        type: "text_delta",
+        contentIndex: 1,
+        delta: "answer",
+      },
     });
     fakeSession.emit({
       type: "message_start",
@@ -1159,7 +1464,11 @@ describe("PiRpcAgentSession", () => {
     });
     fakeSession.emit({
       type: "message_update",
-      assistantMessageEvent: { type: "thinking_delta", contentIndex: 0, delta: "plan" },
+      assistantMessageEvent: {
+        type: "thinking_delta",
+        contentIndex: 0,
+        delta: "plan",
+      },
     });
     fakeSession.emit({
       type: "message_update",
@@ -1167,7 +1476,11 @@ describe("PiRpcAgentSession", () => {
     });
     fakeSession.emit({
       type: "message_update",
-      assistantMessageEvent: { type: "text_delta", contentIndex: 1, delta: "partial answer" },
+      assistantMessageEvent: {
+        type: "text_delta",
+        contentIndex: 1,
+        delta: "partial answer",
+      },
     });
 
     // Block 1 is still buffered behind unfinished block 0 before Stop.
@@ -1177,7 +1490,11 @@ describe("PiRpcAgentSession", () => {
 
     expect(events.timelineItems()).toEqual([
       { type: "reasoning", text: "plan" },
-      { type: "assistant_message", text: "partial answer", messageId: "response-1" },
+      {
+        type: "assistant_message",
+        text: "partial answer",
+        messageId: "response-1",
+      },
     ]);
     await expect(events.nextTurnCancellation()).resolves.toEqual({
       type: "turn_canceled",
@@ -1202,7 +1519,11 @@ describe("PiRpcAgentSession", () => {
     });
     fakeSession.emit({
       type: "message_update",
-      assistantMessageEvent: { type: "thinking_delta", contentIndex: 0, delta: "plan" },
+      assistantMessageEvent: {
+        type: "thinking_delta",
+        contentIndex: 0,
+        delta: "plan",
+      },
     });
     fakeSession.emit({
       type: "message_update",
@@ -1210,14 +1531,22 @@ describe("PiRpcAgentSession", () => {
     });
     fakeSession.emit({
       type: "message_update",
-      assistantMessageEvent: { type: "text_delta", contentIndex: 1, delta: "partial answer" },
+      assistantMessageEvent: {
+        type: "text_delta",
+        contentIndex: 1,
+        delta: "partial answer",
+      },
     });
 
     await session.interrupt();
 
     expect(events.timelineItems()).toEqual([
       { type: "reasoning", text: "plan" },
-      { type: "assistant_message", text: "partial answer", messageId: "response-1" },
+      {
+        type: "assistant_message",
+        text: "partial answer",
+        messageId: "response-1",
+      },
     ]);
     await expect(events.nextTurnCancellation()).resolves.toEqual({
       type: "turn_canceled",
@@ -1269,7 +1598,11 @@ describe("PiRpcAgentSession", () => {
     });
     fakeSession.emit({
       type: "message_update",
-      assistantMessageEvent: { type: "text_delta", contentIndex: 1, delta: "Immediate" },
+      assistantMessageEvent: {
+        type: "text_delta",
+        contentIndex: 1,
+        delta: "Immediate",
+      },
     });
 
     // Must stream immediately without waiting for toolcall_end(0) or message_end.
@@ -1300,11 +1633,19 @@ describe("PiRpcAgentSession", () => {
     });
     fakeSession.emit({
       type: "message_update",
-      assistantMessageEvent: { type: "text_delta", contentIndex: 1, delta: "Direct answer" },
+      assistantMessageEvent: {
+        type: "text_delta",
+        contentIndex: 1,
+        delta: "Direct answer",
+      },
     });
 
     expect(events.timelineItems()).toEqual([
-      { type: "assistant_message", text: "Direct answer", messageId: "response-1" },
+      {
+        type: "assistant_message",
+        text: "Direct answer",
+        messageId: "response-1",
+      },
     ]);
   });
 
@@ -1331,12 +1672,16 @@ describe("PiRpcAgentSession", () => {
   test("uses the Pi entry attached to a submitted prompt after resuming old history", async () => {
     const pi = new FakePi();
     const client = createClient(pi);
-    const session = (await client.resumeSession({
-      provider: "pi",
-      sessionId: "pi-session-1",
-      nativeHandle: "/tmp/native-pi-session",
-      metadata: { cwd: "/workspace/project" },
-    })) as PiRpcAgentSession;
+    const session = (await client.resumeSession(
+      {
+        provider: "pi",
+        sessionId: "pi-session-1",
+        nativeHandle: "/tmp/native-pi-session",
+        metadata: { cwd: "/workspace/project" },
+      },
+      undefined,
+      { approveProjectResources: true },
+    )) as PiRpcAgentSession;
     const events = new SessionEvents(session);
     const fakeSession = pi.latestSession();
     fakeSession.treeUserEntries = [{ id: "entry-old", parentId: null, text: "old prompt" }];
@@ -1430,6 +1775,105 @@ describe("PiRpcAgentSession", () => {
       },
       { type: "turn_completed" },
     ]);
+  });
+
+  test("keeps the turn open when an extension sends context before Pi answers the prompt", async () => {
+    const { pi, session, events } = await createSession();
+    const fakeSession = pi.latestSession();
+
+    // Pi answers `prompt` after before_agent_start, where extensions inject hidden context.
+    fakeSession.holdNextPrompt();
+    const { turnId } = await session.startTurn("hello", {
+      clientMessageId: "client-hello",
+    });
+    fakeSession.emit({
+      type: "message_end",
+      message: {
+        role: "custom",
+        customType: "project-context",
+        content: [{ type: "text", text: "Hidden context" }],
+        display: false,
+      },
+    });
+    // Pi writes its answer and agent_start back to back.
+    const answered = fakeSession.answerHeldPrompt();
+    fakeSession.emit({ type: "agent_start" });
+    fakeSession.emit({ type: "turn_start" });
+    await answered;
+    fakeSession.finishSubmittedUserMessage({
+      id: "entry-hello",
+      parentId: null,
+      text: "hello",
+    });
+
+    expect(events.turnCompletedEvents()).toHaveLength(0);
+    expect(events.timelineItems()).toEqual([
+      {
+        type: "user_message",
+        text: "hello",
+        messageId: "entry-hello",
+        clientMessageId: "client-hello",
+      },
+    ]);
+
+    fakeSession.finishTurn();
+    expect(await events.nextTurnCompletion()).toMatchObject({
+      type: "turn_completed",
+      turnId,
+    });
+    expect(events.turnCompletedEvents()).toHaveLength(1);
+    await session.close();
+  });
+
+  test("keeps the turn open when Pi has answered the prompt and is still starting the run", async () => {
+    const { pi, session, events } = await createSession();
+    const fakeSession = pi.latestSession();
+
+    fakeSession.holdNextPrompt();
+    const { turnId } = await session.startTurn("hello");
+    fakeSession.emit({
+      type: "message_end",
+      message: {
+        role: "custom",
+        content: [{ type: "text", text: "Hidden context" }],
+        display: false,
+      },
+    });
+    fakeSession.state = { ...fakeSession.state, isStreaming: true };
+    await fakeSession.answerHeldPrompt();
+    await flushTurnScheduling();
+    expect(events.turnCompletedEvents()).toHaveLength(0);
+
+    fakeSession.emit({ type: "agent_start" });
+    fakeSession.finishTurn();
+    expect(await events.nextTurnCompletion()).toMatchObject({
+      type: "turn_completed",
+      turnId,
+    });
+    await session.close();
+  });
+
+  test("completes a prompt an extension handled with a custom message once Pi answers it", async () => {
+    const { pi, session, events } = await createSession();
+    const fakeSession = pi.latestSession();
+
+    fakeSession.holdNextPrompt();
+    const { turnId } = await session.startTurn("show status");
+    fakeSession.emit({
+      type: "message_end",
+      message: {
+        role: "custom",
+        content: [{ type: "text", text: "Extension output" }],
+      },
+    });
+    expect(events.turnCompletedEvents()).toHaveLength(0);
+
+    await fakeSession.answerHeldPrompt();
+    expect(await events.nextTurnCompletion()).toMatchObject({
+      type: "turn_completed",
+      turnId,
+    });
+    await session.close();
   });
 
   test("settles an autonomous turn triggered by a Pi extension custom message", async () => {
@@ -1571,8 +2015,15 @@ describe("PiRpcAgentSession", () => {
       ]);
 
       const { turnId } = await session.startTurn("follow-up");
-      fakeSession.finishTurn({ role: "assistant", stopReason: "stop", content: [] });
-      expect(events.turnLifecycleEvents().at(-1)).toEqual({ type: "turn_completed", turnId });
+      fakeSession.finishTurn({
+        role: "assistant",
+        stopReason: "stop",
+        content: [],
+      });
+      expect(events.turnLifecycleEvents().at(-1)).toEqual({
+        type: "turn_completed",
+        turnId,
+      });
     },
   );
 
@@ -1582,7 +2033,11 @@ describe("PiRpcAgentSession", () => {
     const abortFinished = Promise.withResolvers<void>();
     const turnFinished = Promise.withResolvers<void>();
     fakeSession.abort = async () => {
-      fakeSession.finishTurn({ role: "assistant", stopReason: "stop", content: [] });
+      fakeSession.finishTurn({
+        role: "assistant",
+        stopReason: "stop",
+        content: [],
+      });
       turnFinished.resolve();
       await abortFinished.promise;
     };
@@ -1594,7 +2049,11 @@ describe("PiRpcAgentSession", () => {
     fakeSession.emit({ type: "turn_start" });
     abortFinished.resolve();
     await stopping;
-    fakeSession.finishTurn({ role: "assistant", stopReason: "stop", content: [] });
+    fakeSession.finishTurn({
+      role: "assistant",
+      stopReason: "stop",
+      content: [],
+    });
 
     expect(events.turnLifecycleEvents()).toEqual([
       { type: "turn_started", turnId: AUTONOMOUS_TURN_ID },
@@ -1608,7 +2067,11 @@ describe("PiRpcAgentSession", () => {
     const { pi, session, events } = await createSession();
     const fakeSession = pi.latestSession();
     fakeSession.abort = async () => {
-      fakeSession.finishTurn({ role: "assistant", stopReason: "stop", content: [] });
+      fakeSession.finishTurn({
+        role: "assistant",
+        stopReason: "stop",
+        content: [],
+      });
     };
     const { turnId } = await session.startTurn("finish while stopping");
     fakeSession.emit({ type: "agent_start" });
@@ -1652,7 +2115,9 @@ describe("PiRpcAgentSession", () => {
       { type: "turn_started", turnId: AUTONOMOUS_TURN_ID },
       { type: "turn_failed", turnId: AUTONOMOUS_TURN_ID },
     ]);
-    await expect(events.nextTurnFailure()).resolves.toMatchObject({ error: "Pi process exited" });
+    await expect(events.nextTurnFailure()).resolves.toMatchObject({
+      error: "Pi process exited",
+    });
   });
 
   test("preserves the autonomous terminal error when abort rejects", async () => {
@@ -1896,7 +2361,7 @@ describe("PiRpcAgentSession", () => {
         },
       },
       {},
-      { env: { RESUME_PROBE: "expected" } },
+      { env: { RESUME_PROBE: "expected" }, approveProjectResources: true },
     );
 
     expect(session.usageSession?.()).toMatchObject({
@@ -1917,6 +2382,7 @@ describe("PiRpcAgentSession", () => {
       "pi",
       "--mode",
       "rpc",
+      "--approve",
       "--thinking",
       "high",
       "--session",
@@ -1957,7 +2423,10 @@ describe("PiRpcAgentSession", () => {
         expect.objectContaining({
           type: "timeline",
           provider: "pi",
-          item: expect.objectContaining({ type: "assistant_message", text: "Old answer" }),
+          item: expect.objectContaining({
+            type: "assistant_message",
+            text: "Old answer",
+          }),
         }),
       ]),
     );
@@ -2052,7 +2521,9 @@ describe("PiRpcAgentSession", () => {
       // Hydrate the session before its next interactive prompt.
     }
     expect(pi.latestSession().closeCalls).toBe(0);
-    await expect(session.getRuntimeInfo()).resolves.toMatchObject({ provider: "pi" });
+    await expect(session.getRuntimeInfo()).resolves.toMatchObject({
+      provider: "pi",
+    });
   });
 
   test("resumes a session whose model was removed on the model Pi falls back to", async () => {
@@ -2066,7 +2537,10 @@ describe("PiRpcAgentSession", () => {
       provider: "pi",
       sessionId: "pi-session-1",
       nativeHandle: "/tmp/native-pi-session",
-      metadata: { cwd: "/workspace/project", model: "9router/deepseek-v4-flash" },
+      metadata: {
+        cwd: "/workspace/project",
+        model: "9router/deepseek-v4-flash",
+      },
     });
     onTestFinished(() => session.close());
 
@@ -2078,7 +2552,11 @@ describe("PiRpcAgentSession", () => {
 
   test("resumes a session on the requested model when it differs from the session's", async () => {
     const pi = new FakePi();
-    const requestedModel = { ...RESTRICTED_THINKING_MODEL, provider: "openrouter", id: "a" };
+    const requestedModel = {
+      ...RESTRICTED_THINKING_MODEL,
+      provider: "openrouter",
+      id: "a",
+    };
     pi.queueSessionSetup((session) => {
       session.state = { ...session.state, model: RESTRICTED_THINKING_MODEL };
       session.models = [RESTRICTED_THINKING_MODEL, requestedModel];
@@ -2094,13 +2572,19 @@ describe("PiRpcAgentSession", () => {
     onTestFinished(() => session.close());
 
     expect(pi.latestSession().setModelRequests).toEqual([{ provider: "openrouter", modelId: "a" }]);
-    await expect(session.getRuntimeInfo()).resolves.toMatchObject({ model: "openrouter/a" });
+    await expect(session.getRuntimeInfo()).resolves.toMatchObject({
+      model: "openrouter/a",
+    });
     expect(session.describePersistence()?.metadata?.model).toBe("openrouter/a");
   });
 
   test("resumes on a requested model written as provider:id", async () => {
     const pi = new FakePi();
-    const requestedModel = { ...RESTRICTED_THINKING_MODEL, provider: "openrouter", id: "a" };
+    const requestedModel = {
+      ...RESTRICTED_THINKING_MODEL,
+      provider: "openrouter",
+      id: "a",
+    };
     pi.queueSessionSetup((session) => {
       session.state = { ...session.state, model: RESTRICTED_THINKING_MODEL };
       session.models = [RESTRICTED_THINKING_MODEL, requestedModel];
@@ -2115,12 +2599,18 @@ describe("PiRpcAgentSession", () => {
     });
     onTestFinished(() => session.close());
 
-    await expect(session.getRuntimeInfo()).resolves.toMatchObject({ model: "openrouter/a" });
+    await expect(session.getRuntimeInfo()).resolves.toMatchObject({
+      model: "openrouter/a",
+    });
   });
 
   test("fails the resume when switching to an available model fails", async () => {
     const pi = new FakePi();
-    const requestedModel = { ...RESTRICTED_THINKING_MODEL, provider: "openrouter", id: "a" };
+    const requestedModel = {
+      ...RESTRICTED_THINKING_MODEL,
+      provider: "openrouter",
+      id: "a",
+    };
     pi.queueSessionSetup((session) => {
       session.state = { ...session.state, model: RESTRICTED_THINKING_MODEL };
       session.models = [RESTRICTED_THINKING_MODEL, requestedModel];
@@ -2159,7 +2649,27 @@ describe("PiRpcAgentSession", () => {
 
     expect(pi.recordedLaunches[0]?.thinkingOptionId).toBe("medium");
     expect(session.describePersistence()?.metadata?.thinkingOptionId).toBe("high");
-    await expect(session.getRuntimeInfo()).resolves.toMatchObject({ thinkingOptionId: "high" });
+    await expect(session.getRuntimeInfo()).resolves.toMatchObject({
+      thinkingOptionId: "high",
+    });
+  });
+
+  test("does not approve persisted Pi sessions when the workspace is untrusted", async () => {
+    const pi = new FakePi();
+    const client = createClient(pi);
+
+    await client.resumeSession(
+      {
+        provider: "pi",
+        sessionId: "pi-session-untrusted",
+        nativeHandle: "/tmp/native-pi-untrusted",
+        metadata: { cwd: "/workspace/untrusted" },
+      },
+      undefined,
+      { approveProjectResources: false },
+    );
+
+    expect(pi.recordedLaunches[0]?.argv).not.toContain("--approve");
   });
 
   test("reports the persisted Pi entry attached to the submitted message", async () => {
@@ -2217,7 +2727,11 @@ describe("PiRpcAgentSession", () => {
     const entries = [
       piUserEntry({ id: "one", parentId: null, text: "first" }),
       piAssistantEntry("one-reply", "one"),
-      piUserEntry({ id: "abandoned", parentId: "one-reply", text: "rewound away" }),
+      piUserEntry({
+        id: "abandoned",
+        parentId: "one-reply",
+        text: "rewound away",
+      }),
       piAssistantEntry("abandoned-reply", "abandoned"),
       piUserEntry({ id: "two", parentId: "one-reply", text: "second" }),
       piAssistantEntry("two-reply", "two"),
@@ -2254,6 +2768,7 @@ describe("PiRpcAgentSession", () => {
         daemonAppendSystemPrompt: "Daemon prompt",
         pluginAppendSystemPrompt: ["Plugin one", "Plugin two"],
       }),
+      { approveProjectResources: true },
     );
 
     const actualLaunch = pi.recordedLaunches[0]!;
@@ -2265,6 +2780,7 @@ describe("PiRpcAgentSession", () => {
       "pi",
       "--mode",
       "rpc",
+      "--approve",
       "--extension",
       actualLaunch.extensionPaths[0],
     ]);
@@ -2298,6 +2814,7 @@ describe("PiRpcAgentSession", () => {
         daemonAppendSystemPrompt: "Daemon prompt",
         pluginAppendSystemPrompt: ["Plugin one", "Plugin two"],
       },
+      { approveProjectResources: true },
     );
 
     expect(pi.recordedLaunches).toHaveLength(1);
@@ -2311,6 +2828,7 @@ describe("PiRpcAgentSession", () => {
       "pi",
       "--mode",
       "rpc",
+      "--approve",
       "--thinking",
       "high",
       "--session",
@@ -2328,7 +2846,11 @@ describe("PiRpcAgentSession", () => {
   test("updates model and thinking through Pi runtime commands", async () => {
     const { pi, session } = await createSession();
     const fakeSession = pi.latestSession();
-    fakeSession.setModelResult = { provider: "openrouter", id: "model-a", name: "Model A" };
+    fakeSession.setModelResult = {
+      provider: "openrouter",
+      id: "model-a",
+      name: "Model A",
+    };
 
     await session.setModel("openrouter/model-a");
     await session.setThinkingOption("high");
@@ -2398,7 +2920,9 @@ describe("PiRpcAgentSession", () => {
     const fakeSession = pi.latestSession();
     fakeSession.state = { ...fakeSession.state, thinkingLevel: "off" };
 
-    await expect(session.getRuntimeInfo()).resolves.toMatchObject({ thinkingOptionId: "off" });
+    await expect(session.getRuntimeInfo()).resolves.toMatchObject({
+      thinkingOptionId: "off",
+    });
     expect(session.describePersistence()?.metadata?.thinkingOptionId).toBe("off");
   });
 
@@ -2419,10 +2943,16 @@ describe("PiRpcAgentSession", () => {
       runtime.emit({ type: "thinking_level_changed", level });
 
       expect(changes).toEqual([
-        { type: "thinking_option_changed", provider: "pi", thinkingOptionId: level },
+        {
+          type: "thinking_option_changed",
+          provider: "pi",
+          thinkingOptionId: level,
+        },
       ]);
       expect(session.describePersistence()?.metadata?.thinkingOptionId).toBe(level);
-      await expect(session.getRuntimeInfo()).resolves.toMatchObject({ thinkingOptionId: level });
+      await expect(session.getRuntimeInfo()).resolves.toMatchObject({
+        thinkingOptionId: level,
+      });
     },
   );
 
@@ -2549,6 +3079,27 @@ describe("PiRpcAgentSession", () => {
     ]);
   });
 
+  test("requests session reload when settings change after Stop retires Pi", async () => {
+    const { pi, session } = await createSession();
+    try {
+      await session.startTurn("hello");
+      pi.latestSession().emit({
+        type: "process_exit",
+        error: "Pi stopped",
+        stopTimedOut: true,
+      });
+
+      await expect(session.setModel("openai/gpt-4o")).rejects.toThrow(
+        /after its process was stopped/,
+      );
+      await expect(session.setThinkingOption("high")).rejects.toThrow(
+        /after its process was stopped/,
+      );
+    } finally {
+      await session.close();
+    }
+  });
+
   test("fails the active turn when the Pi process exits mid-turn", async () => {
     const { pi, session, events } = await createSession();
 
@@ -2571,7 +3122,9 @@ describe("PiRpcAgentSession", () => {
         const runtime = pi.latestSession();
         runtime.emit({ type: "process_exit", error: "Pi exited" });
         if (active) {
-          await expect(events.nextTurnFailure()).resolves.toMatchObject({ error: "Pi exited" });
+          await expect(events.nextTurnFailure()).resolves.toMatchObject({
+            error: "Pi exited",
+          });
         }
         const promptCount = runtime.prompts.length;
 
@@ -2618,10 +3171,16 @@ describe("PiRpcAgentSession", () => {
 
     await flushTurnScheduling();
     const usageCompletion = await events.nextTurnCompletion();
-    expect(usageCompletion).toMatchObject({ type: "turn_completed", turnId: usageTurnId });
+    expect(usageCompletion).toMatchObject({
+      type: "turn_completed",
+      turnId: usageTurnId,
+    });
     expect(events.timelineAndCompletionEvents()).toEqual([
       { type: "timeline", item: { type: "user_message", text: "/usage" } },
-      { type: "timeline", item: { type: "assistant_message", text: "Usage 12%" } },
+      {
+        type: "timeline",
+        item: { type: "assistant_message", text: "Usage 12%" },
+      },
       { type: "turn_completed" },
     ]);
 
@@ -2671,7 +3230,11 @@ describe("PiRpcAgentSession", () => {
     expect(events.timelineAndCompletionEvents()).toEqual([
       {
         type: "timeline",
-        item: { type: "notification", level: "info", message: "Plan mode enabled" },
+        item: {
+          type: "notification",
+          level: "info",
+          message: "Plan mode enabled",
+        },
       },
       { type: "timeline", item: { type: "user_message", text: "/plan on" } },
       { type: "turn_completed" },
@@ -2694,7 +3257,11 @@ describe("PiRpcAgentSession", () => {
     await flushTurnScheduling();
     expect(events.turnCompletedEvents()).toHaveLength(0);
     expect(events.timelineItems()).toEqual([
-      { type: "notification", level: "info", message: "Shown despite turn start" },
+      {
+        type: "notification",
+        level: "info",
+        message: "Shown despite turn start",
+      },
     ]);
 
     fakeSession.finishTurn();
@@ -2792,7 +3359,9 @@ describe("PiRpcAgentSession", () => {
     const scheduler = new ManualUsagePollScheduler();
     const { pi, session, events } = await createSession(new FakePi(), scheduler);
     const fakeSession = pi.latestSession();
-    fakeSession.stats = { contextUsage: { contextWindow: 200_000, tokens: 130 } };
+    fakeSession.stats = {
+      contextUsage: { contextWindow: 200_000, tokens: 130 },
+    };
 
     await session.startTurn("hello");
     scheduler.poll();
@@ -2811,7 +3380,9 @@ describe("PiRpcAgentSession", () => {
     const scheduler = new ManualUsagePollScheduler();
     const { pi, session, events } = await createSession(new FakePi(), scheduler);
     const fakeSession = pi.latestSession();
-    fakeSession.stats = { contextUsage: { contextWindow: 200_000, tokens: 130 } };
+    fakeSession.stats = {
+      contextUsage: { contextWindow: 200_000, tokens: 130 },
+    };
     fakeSession.getSessionStatsError = new Error("stats unavailable");
 
     const { turnId } = await session.startTurn("hello");
@@ -2835,7 +3406,9 @@ describe("PiRpcAgentSession", () => {
     const scheduler = new ManualUsagePollScheduler();
     const { pi, session } = await createSession(new FakePi(), scheduler);
     const fakeSession = pi.latestSession();
-    fakeSession.stats = { contextUsage: { contextWindow: 200_000, tokens: 130 } };
+    fakeSession.stats = {
+      contextUsage: { contextWindow: 200_000, tokens: 130 },
+    };
 
     await session.startTurn("hello");
     expect(scheduler.activePollCount()).toBe(1);
@@ -2853,7 +3426,9 @@ describe("PiRpcAgentSession", () => {
     const scheduler = new ManualUsagePollScheduler();
     const { pi, session, events } = await createSession(new FakePi(), scheduler);
     const fakeSession = pi.latestSession();
-    fakeSession.stats = { contextUsage: { contextWindow: 200_000, tokens: 130 } };
+    fakeSession.stats = {
+      contextUsage: { contextWindow: 200_000, tokens: 130 },
+    };
 
     const first = await session.startTurn("first");
     fakeSession.finishTurn();
@@ -2870,7 +3445,9 @@ describe("PiRpcAgentSession", () => {
     expect(events.usageUpdatedEvents()).toHaveLength(1);
     expect(events.turnCompletedEvents()).toHaveLength(2);
 
-    fakeSession.stats = { contextUsage: { contextWindow: 200_000, tokens: 160 } };
+    fakeSession.stats = {
+      contextUsage: { contextWindow: 200_000, tokens: 160 },
+    };
     const third = await session.startTurn("third");
     fakeSession.finishTurn();
     await flushTurnScheduling();
@@ -2900,7 +3477,11 @@ describe("PiRpcAgentSession steering", () => {
     expect(fakeSession.steerCalls).toEqual([{ message: "join the running work", imageCount: 0 }]);
 
     fakeSession.finishAgentRun({
-      message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "done" }] },
+      message: {
+        role: "assistant",
+        stopReason: "stop",
+        content: [{ type: "text", text: "done" }],
+      },
       willRetry: false,
     });
     fakeSession.settleTurn();
@@ -2949,9 +3530,13 @@ describe("PiRpcAgentSession steering", () => {
   test("does not reuse the foreground client ID for a steer without one", async () => {
     const { pi, session, events } = await createSession();
     const fakeSession = pi.latestSession();
-    const { turnId } = await session.startTurn("work", { clientMessageId: "client-prompt-1" });
+    const { turnId } = await session.startTurn("work", {
+      clientMessageId: "client-prompt-1",
+    });
 
-    await session.steerActiveTurn("steer without a client ID", { expectedTurnId: turnId });
+    await session.steerActiveTurn("steer without a client ID", {
+      expectedTurnId: turnId,
+    });
     fakeSession.finishSubmittedUserMessage({
       id: "entry-steer-1",
       parentId: null,
@@ -2979,8 +3564,16 @@ describe("PiRpcAgentSession steering", () => {
       clientMessageId: "client-steer-2",
     });
 
-    fakeSession.finishSubmittedUserMessage({ id: "entry-1", parentId: null, text: "steer one" });
-    fakeSession.finishSubmittedUserMessage({ id: "entry-2", parentId: null, text: "steer two" });
+    fakeSession.finishSubmittedUserMessage({
+      id: "entry-1",
+      parentId: null,
+      text: "steer one",
+    });
+    fakeSession.finishSubmittedUserMessage({
+      id: "entry-2",
+      parentId: null,
+      text: "steer two",
+    });
 
     const userMessages = events.timelineItems().filter((item) => item.type === "user_message");
     expect(userMessages).toEqual([
@@ -3011,7 +3604,9 @@ describe("PiRpcAgentSession steering", () => {
 
     fakeSession.finishTurn();
     await flushTurnScheduling();
-    const idle = await session.steerActiveTurn("steer", { expectedTurnId: turnId });
+    const idle = await session.steerActiveTurn("steer", {
+      expectedTurnId: turnId,
+    });
     expect(idle).toEqual({ status: "unavailable" });
     expect(fakeSession.steerCalls).toEqual([]);
   });
@@ -3021,7 +3616,9 @@ describe("PiRpcAgentSession steering", () => {
     const fakeSession = pi.latestSession();
     const { turnId } = await session.startTurn("run");
 
-    const result = await session.steerActiveTurn("/model", { expectedTurnId: turnId });
+    const result = await session.steerActiveTurn("/model", {
+      expectedTurnId: turnId,
+    });
 
     expect(result).toEqual({ status: "unavailable" });
     expect(fakeSession.steerCalls).toEqual([]);
@@ -3031,7 +3628,11 @@ describe("PiRpcAgentSession steering", () => {
     const { pi, session, events } = await createSession();
     const fakeSession = pi.latestSession();
     fakeSession.commands = [
-      { name: "keepwarm", description: "Keep the cache warm", source: "extension" },
+      {
+        name: "keepwarm",
+        description: "Keep the cache warm",
+        source: "extension",
+      },
       { name: "skill:review", description: "Review", source: "skill" },
       { name: "fix-tests", description: "Fix tests", source: "prompt" },
     ];
@@ -3055,7 +3656,10 @@ describe("PiRpcAgentSession steering", () => {
 
     fakeSession.finishTurn();
     await events.nextTurnCompletion();
-    expect(events.turnLifecycleEvents()).toContainEqual({ type: "turn_completed", turnId });
+    expect(events.turnLifecycleEvents()).toContainEqual({
+      type: "turn_completed",
+      turnId,
+    });
     expect(session.tryHandleOutOfBand("/keepwarm off")).toBeNull();
   });
 
@@ -3089,7 +3693,9 @@ describe("PiRpcAgentSession steering", () => {
     const { turnId } = await session.startTurn("run");
     fakeSession.steerError = new Error("Unknown command: steer");
 
-    const result = await session.steerActiveTurn("steer", { expectedTurnId: turnId });
+    const result = await session.steerActiveTurn("steer", {
+      expectedTurnId: turnId,
+    });
 
     expect(result).toEqual({ status: "unavailable" });
     expect(fakeSession.steerCalls).toEqual([{ message: "steer", imageCount: 0 }]);
@@ -3143,7 +3749,9 @@ describe("PiRpcAgentSession steering", () => {
     });
     await events.nextPermissionRequest();
 
-    const result = await session.steerActiveTurn("answer instead", { expectedTurnId: turnId });
+    const result = await session.steerActiveTurn("answer instead", {
+      expectedTurnId: turnId,
+    });
 
     expect(result).toEqual({ status: "accepted" });
     expect(fakeSession.extensionUiResponses).toEqual([]);
@@ -3162,7 +3770,9 @@ describe("PiRpcAgentSession steering", () => {
     await flushTurnScheduling();
 
     const second = await session.startTurn("next");
-    await session.steerActiveTurn("fresh steer", { expectedTurnId: second.turnId });
+    await session.steerActiveTurn("fresh steer", {
+      expectedTurnId: second.turnId,
+    });
     fakeSession.finishSubmittedUserMessage({
       id: "entry-late",
       parentId: null,
@@ -3210,14 +3820,22 @@ describe("PiRpcAgentClient", () => {
           type: "message",
           id: "entry-2",
           timestamp: "2026-01-01T00:00:03.000Z",
-          message: { role: "user", content: [{ type: "text", text: "last prompt" }] },
+          message: {
+            role: "user",
+            content: [{ type: "text", text: "last prompt" }],
+          },
         }),
       ].join("\n") + "\n",
       "utf8",
     );
     writeFileSync(
       path.join(sessionsDir, "other.jsonl"),
-      `${JSON.stringify({ type: "session", version: 3, id: "other", cwd: otherCwd })}\n`,
+      `${JSON.stringify({
+        type: "session",
+        version: 3,
+        id: "other",
+        cwd: otherCwd,
+      })}\n`,
       "utf8",
     );
     const client = new PiRpcAgentClient({
@@ -3226,7 +3844,10 @@ describe("PiRpcAgentClient", () => {
     });
 
     await expect(
-      client.listImportableSessions({ cwd, providerOptions: { sessionDir: sessionsDir } }),
+      client.listImportableSessions({
+        cwd,
+        providerOptions: { sessionDir: sessionsDir },
+      }),
     ).resolves.toEqual([
       {
         providerHandleId: sessionFile,
@@ -3276,7 +3897,10 @@ describe("PiRpcAgentClient", () => {
     });
 
     await expect(
-      client.listImportableSessions({ cwd, providerOptions: { sessionDir: sessionsDir } }),
+      client.listImportableSessions({
+        cwd,
+        providerOptions: { sessionDir: sessionsDir },
+      }),
     ).resolves.toMatchObject([
       {
         providerHandleId: sessionFile,
@@ -3343,7 +3967,11 @@ describe("PiRpcAgentClient", () => {
 
     const imported = await client.importSession(
       { providerHandleId: sessionFile, cwd },
-      { config: createConfig({ cwd }), storedConfig: createConfig({ cwd }) },
+      {
+        config: createConfig({ cwd }),
+        storedConfig: createConfig({ cwd }),
+        launchContext: { approveProjectResources: true },
+      },
     );
 
     const actualLaunch = pi.recordedLaunches[0]!;
@@ -3352,6 +3980,7 @@ describe("PiRpcAgentClient", () => {
       "pi",
       "--mode",
       "rpc",
+      "--approve",
       "--thinking",
       "high",
       "--session",
@@ -3401,13 +4030,26 @@ describe("PiRpcAgentClient", () => {
       ],
       modes: [],
     });
-    expect(pi.recordedLaunches[0]).toMatchObject({ cwd: "/workspace/with-extension" });
+    expect(pi.recordedLaunches[0]).toMatchObject({
+      cwd: "/workspace/with-extension",
+    });
+    expect(pi.recordedLaunches[0]?.argv).not.toContain("--approve");
   });
 
   test("marks the model Pi resolves from its own settings as the catalog default", async () => {
     const pi = new FakePi();
-    const unconfigured = { provider: "openai", id: "gpt-4", name: "GPT-4", reasoning: false };
-    const configured = { provider: "zai", id: "glm-5.3", name: "GLM-5.3", reasoning: true };
+    const unconfigured = {
+      provider: "openai",
+      id: "gpt-4",
+      name: "GPT-4",
+      reasoning: false,
+    };
+    const configured = {
+      provider: "zai",
+      id: "glm-5.3",
+      name: "GLM-5.3",
+      reasoning: true,
+    };
     pi.queueSessionSetup((session) => {
       session.models = [unconfigured, configured];
       session.state = { ...session.state, model: configured };
@@ -3446,7 +4088,12 @@ describe("PiRpcAgentClient", () => {
         metadata: { provider: "kimi-coding", modelId: "kimi-k3" },
         thinkingOptions: [
           { id: "low", label: "Low", description: "Faster reasoning" },
-          { id: "high", label: "High", description: "Deeper reasoning", isDefault: true },
+          {
+            id: "high",
+            label: "High",
+            description: "Deeper reasoning",
+            isDefault: true,
+          },
           { id: "max", label: "Max", description: "Extreme reasoning" },
         ],
         defaultThinkingOptionId: "high",
@@ -3465,7 +4112,12 @@ describe("PiRpcAgentClient", () => {
       name: "a partial thinking map",
       model: {
         ...RESTRICTED_THINKING_MODEL,
-        thinkingLevelMap: { minimal: null, medium: null, xhigh: "extra-high", max: null },
+        thinkingLevelMap: {
+          minimal: null,
+          medium: null,
+          xhigh: "extra-high",
+          max: null,
+        },
       },
       optionIds: ["off", "low", "high", "xhigh"],
       defaultThinkingOptionId: "high",
@@ -3623,9 +4275,24 @@ describe("PiRpcAgentClient", () => {
         argumentHint: "[on|off|toggle]",
         kind: "command",
       },
-      { name: "review", description: "Review changes", argumentHint: "", kind: "command" },
-      { name: "fix-tests", description: "Fix tests", argumentHint: "", kind: "command" },
-      { name: "skill:docs", description: "Read docs", argumentHint: "", kind: "skill" },
+      {
+        name: "review",
+        description: "Review changes",
+        argumentHint: "",
+        kind: "command",
+      },
+      {
+        name: "fix-tests",
+        description: "Fix tests",
+        argumentHint: "",
+        kind: "command",
+      },
+      {
+        name: "skill:docs",
+        description: "Read docs",
+        argumentHint: "",
+        kind: "skill",
+      },
     ]);
   });
 
@@ -3653,7 +4320,11 @@ describe("PiRpcAgentClient", () => {
     const { pi, session } = await createSession();
     pi.latestSession().commands = [
       { name: "compact", description: "Compact from RPC", source: "extension" },
-      { name: "autocompact", description: "Auto compact from RPC", source: "extension" },
+      {
+        name: "autocompact",
+        description: "Auto compact from RPC",
+        source: "extension",
+      },
     ];
 
     await expect(session.listCommands()).resolves.toEqual([
@@ -3722,7 +4393,10 @@ describe("PiRpcAgentClient", () => {
 
     fakeSession.finishTurn();
     await events.nextTurnCompletion();
-    expect(events.turnLifecycleEvents()).toContainEqual({ type: "turn_completed", turnId });
+    expect(events.turnLifecycleEvents()).toContainEqual({
+      type: "turn_completed",
+      turnId,
+    });
     expect(events.eventTypes()).not.toContain("turn_failed");
   });
 
@@ -4056,7 +4730,12 @@ describe("PiRpcAgentClient", () => {
             url: "http://127.0.0.1:6767/mcp/agents?callerAgentId=agent-1",
             headers: { Authorization: "Bearer token" },
           },
-          local: { type: "stdio", command: "node", args: ["server.js"], env: { KEY: "`${x}`" } },
+          local: {
+            type: "stdio",
+            command: "node",
+            args: ["server.js"],
+            env: { KEY: "`${x}`" },
+          },
         },
       }),
     );
@@ -4087,7 +4766,10 @@ describe("PiRpcAgentClient", () => {
     pi.queueCommands([{ name: "mcp", source: "extension", sourceInfo: { path: "builtin:mcp" } }]);
     const session = await client.resumeSession(persistence, {
       mcpServers: {
-        paseo: { type: "http", url: "http://127.0.0.1:7777/mcp/agents?callerAgentId=agent-2" },
+        paseo: {
+          type: "http",
+          url: "http://127.0.0.1:7777/mcp/agents?callerAgentId=agent-2",
+        },
       },
     });
     onTestFinished(() => session.close());
@@ -4107,11 +4789,17 @@ describe("PiRpcAgentClient", () => {
     const pi = new FakePi();
     pi.queueCommands([
       { name: "mcp", source: "extension", sourceInfo: { path: "builtin:mcp" } },
-      { name: "mcp:1", source: "extension", sourceInfo: { source: "npm:pi-mcp-adapter" } },
+      {
+        name: "mcp:1",
+        source: "extension",
+        sourceInfo: { source: "npm:pi-mcp-adapter" },
+      },
     ]);
     const session = await createClient(pi).createSession(
       createConfig({
-        mcpServers: { paseo: { type: "http", url: "http://127.0.0.1:6767/mcp/agents" } },
+        mcpServers: {
+          paseo: { type: "http", url: "http://127.0.0.1:6767/mcp/agents" },
+        },
       }),
       { env: { PI_CODING_AGENT_DIR: agentDir } },
     );
@@ -4123,11 +4811,23 @@ describe("PiRpcAgentClient", () => {
   });
 
   test.each([
-    { name: "legacy", config: { type: "sse" as const, url: "https://example.com/sse" } },
-    { name: "foo.bar", config: { type: "http" as const, url: "https://example.com/mcp" } },
+    {
+      name: "legacy",
+      config: { type: "sse" as const, url: "https://example.com/sse" },
+    },
+    {
+      name: "foo.bar",
+      config: { type: "http" as const, url: "https://example.com/mcp" },
+    },
   ])("rejects $name, which Pi's built-in MCP cannot register", async ({ name, config }) => {
     const pi = new FakePi();
-    pi.queueCommands([{ name: "mcp", source: "extension", sourceInfo: { path: "builtin:mcp" } }]);
+    pi.queueCommands([
+      {
+        name: "mcp",
+        source: "extension",
+        sourceInfo: { path: "builtin:mcp" },
+      },
+    ]);
 
     await expect(
       createClient(pi).createSession(createConfig({ mcpServers: { [name]: config } })),
@@ -4152,6 +4852,7 @@ describe("PiRpcAgentClient", () => {
     );
 
     expect(pi.recordedLaunches).toHaveLength(2);
+    expect(pi.recordedLaunches[0]?.argv).not.toContain("--approve");
     const actualLaunch = pi.recordedLaunches[1]!;
     expect(actualLaunch.extensionPaths).toHaveLength(1);
     expect(actualLaunch.argv).toEqual([
@@ -4230,7 +4931,10 @@ describe("PiRpcAgentClient history resume", () => {
         type: "message",
         id: "entry-2",
         parentId: "entry-1",
-        message: { role: "assistant", content: [{ type: "text", text: "Dans la cuisine." }] },
+        message: {
+          role: "assistant",
+          content: [{ type: "text", text: "Dans la cuisine." }],
+        },
       }),
     ]
       .map((line) => `${line}\n`)
@@ -4250,7 +4954,10 @@ describe("PiRpcAgentClient history resume", () => {
     };
   }
 
-  function readSessionCopy(sessionFile: string): { header: unknown; body: string } {
+  function readSessionCopy(sessionFile: string): {
+    header: unknown;
+    body: string;
+  } {
     const content = readUtf8File(sessionFile);
     const headerEnd = content.indexOf("\n");
     return {
@@ -4265,7 +4972,9 @@ describe("PiRpcAgentClient history resume", () => {
     purpose: "history" | "interactive",
     overrides: Partial<AgentSessionConfig> = {},
   ): Promise<AgentSession> {
-    return client.resumeSession(archived.handle, overrides, undefined, { purpose });
+    return client.resumeSession(archived.handle, overrides, undefined, {
+      purpose,
+    });
   }
 
   function writeFakePiProcess(): {
@@ -4456,7 +5165,9 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
   });
 
   test("a history resume of an agent whose folder is gone opens its session in a real Pi process started from the home directory", async () => {
-    const archived = writeArchivedSession(createDeletedFolder(), { model: "openrouter/b" });
+    const archived = writeArchivedSession(createDeletedFolder(), {
+      model: "openrouter/b",
+    });
     const fakePiProcess = writeFakePiProcess();
     const logger = pino({ level: "silent" });
     const client = new PiRpcAgentClient({
@@ -4513,8 +5224,30 @@ describe("Pi catalog model labels", () => {
       label: "Qwen3 IQ3_S (tail skip: on, 52/56)",
     },
     {
+      name: "keeps a colon inside a bracketed model annotation",
+      model: {
+        provider: "amd-tokenlab",
+        id: "Qwen3.8-27B",
+        name: "Qwen3.8-27B [CI: 68.1]",
+      },
+      label: "Qwen3.8-27B [CI: 68.1]",
+    },
+    {
+      name: "drops a vendor prefix that carries a bracketed tag",
+      model: {
+        provider: "openrouter",
+        id: "tokenlab/Qwen3.8-27B",
+        name: "[free] TokenLab: Qwen3.8-27B",
+      },
+      label: "Qwen3.8-27B",
+    },
+    {
       name: "drops the vendor prefix from an upstream model name",
-      model: { provider: "openrouter", id: "openai/gpt-5.5", name: "OpenAI: GPT-5.5" },
+      model: {
+        provider: "openrouter",
+        id: "openai/gpt-5.5",
+        name: "OpenAI: GPT-5.5",
+      },
       label: "GPT-5.5",
     },
     {
@@ -4533,7 +5266,11 @@ describe("Pi catalog model labels", () => {
     },
     {
       name: "falls back to an id with spaces when the name is blank",
-      model: { provider: "local", id: "DeepSeek-V4.1-Flash 2.25bpw (Strata)", name: "  " },
+      model: {
+        provider: "local",
+        id: "DeepSeek-V4.1-Flash 2.25bpw (Strata)",
+        name: "  ",
+      },
       label: "DeepSeek-V4.1-Flash 2.25bpw (Strata)",
     },
   ])("$name", async ({ model, label }) => {
@@ -4571,6 +5308,16 @@ test("pi runtime safety protects queued replies and runtime-owned activity", asy
   expect(await session.canStopRuntime!()).toBe(true);
   native.getStateError = new Error("Unable to prove idle");
   await expect(session.canStopRuntime!()).rejects.toThrow("Unable to prove idle");
+});
+
+test("pi runtime safety lets idle cleanup collect a runtime whose process exited", async () => {
+  const runtime = new FakePi();
+  const session = await createClient(runtime).createSession(createConfig());
+  onTestFinished(() => session.close());
+  const native = runtime.latestSession();
+  native.getStateError = new Error("Pi RPC process is closed");
+  native.emit({ type: "process_exit", error: "Pi exited" });
+  expect(await session.canStopRuntime!()).toBe(true);
 });
 
 test("reserves the Pi turn while an image prompt is materialized", async () => {
@@ -4654,7 +5401,11 @@ describe("Pi tool-result images", () => {
         result: {
           content: [
             { type: "text", text: "captured" },
-            { type: "image", data: Buffer.from("hello").toString("base64"), mimeType: "image/png" },
+            {
+              type: "image",
+              data: Buffer.from("hello").toString("base64"),
+              mimeType: "image/png",
+            },
           ],
           structuredContent: {
             type: "image",
@@ -4667,7 +5418,10 @@ describe("Pi tool-result images", () => {
       });
       fakeSession.emit({
         type: "message_update",
-        assistantMessageEvent: { type: "text_delta", delta: "Image read complete." },
+        assistantMessageEvent: {
+          type: "text_delta",
+          delta: "Image read complete.",
+        },
       });
       fakeSession.finishTurn();
       await events.nextTurnCompletion();
@@ -4689,9 +5443,14 @@ describe("Pi tool-result images", () => {
           type: "assistant_message",
           text: expect.stringContaining("![Image]("),
         }),
-        expect.objectContaining({ type: "assistant_message", text: "Image read complete." }),
+        expect.objectContaining({
+          type: "assistant_message",
+          text: "Image read complete.",
+        }),
       ]);
-      expect(events.timelineAndCompletionEvents().at(-1)).toEqual({ type: "turn_completed" });
+      expect(events.timelineAndCompletionEvents().at(-1)).toEqual({
+        type: "turn_completed",
+      });
     },
   );
 });

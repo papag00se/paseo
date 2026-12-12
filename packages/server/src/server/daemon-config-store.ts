@@ -21,6 +21,7 @@ import {
 import type { AgentSkillSelection } from "@getpaseo/protocol/messages";
 import type { SpeechSettingsPatch } from "@getpaseo/protocol/speech/rpc-schemas";
 import { mergeSpeechSettingsPatch, type SpeechSettingsOwner } from "./speech/speech-settings.js";
+import { resolveDaemonToolsFromMutableConfig } from "./tools-config.js";
 
 export type { MutableDaemonConfig, MutableDaemonConfigPatch } from "@getpaseo/protocol/messages";
 
@@ -30,8 +31,19 @@ type ProviderOverride = import("./agent/provider-launch-config.js").ProviderOver
 
 interface SupportedMutableConfigPatch {
   relay?: { enabled?: boolean; requireProtectedSecurity?: boolean };
+  // COMPAT(legacyToolsConfig): added in v0.18.2, remove after 2027-06-01.
   mcp?: { injectIntoAgents?: boolean };
+  tools?: {
+    enabled?: boolean;
+    groups?: {
+      orchestration?: boolean;
+      schedules?: boolean;
+      changeRequests?: boolean;
+      browser?: boolean;
+    };
+  };
   usage?: { enabled: boolean };
+  // COMPAT(legacyToolsConfig): added in v0.18.2, remove after 2027-06-01.
   browserTools?: { enabled?: boolean };
   providers?: MutableDaemonConfig["providers"];
   removeProviders?: string[];
@@ -140,7 +152,9 @@ function omitProvidersFromConfig<T extends { providers?: Record<string, unknown>
 }
 
 function omitMetadataGenerationProvidersFromConfig<
-  T extends { metadataGeneration?: { providers?: Array<{ provider?: unknown }> } },
+  T extends {
+    metadataGeneration?: { providers?: Array<{ provider?: unknown }> };
+  },
 >(config: T, providers: readonly string[]): T {
   if (providers.length === 0 || !config.metadataGeneration?.providers) {
     return config;
@@ -164,7 +178,9 @@ function omitMetadataGenerationProvidersFromConfig<
 }
 
 function normalizeMetadataGeneration<
-  T extends { metadataGeneration?: { providers?: unknown[]; instructions?: string } },
+  T extends {
+    metadataGeneration?: { providers?: unknown[]; instructions?: string };
+  },
 >(config: T): T {
   const metadataGeneration = config.metadataGeneration;
   if (!metadataGeneration || metadataGeneration.instructions === undefined) {
@@ -229,7 +245,10 @@ function foldConfigProfiles<T extends { agentProfiles?: AgentProfile[] }>(input:
   if (!config.agentProfiles) return config;
   const convert = (provider: string, options: Record<string, unknown> | undefined) =>
     convertLegacyOptions({
-      provider: resolveAdapter({ provider, extendsOf: (id) => providers?.[id]?.extends }),
+      provider: resolveAdapter({
+        provider,
+        extendsOf: (id) => providers?.[id]?.extends,
+      }),
       options,
     });
   const identity = (_provider: string, options: Record<string, unknown> | undefined) => options;
@@ -244,8 +263,15 @@ function foldConfigProfiles<T extends { agentProfiles?: AgentProfile[] }>(input:
       convert: convertWith,
     });
     const { providerOptions, ...converted } = convertLegacyClaudeUltracode(
-      { ...folded, thinkingOptionId: profile.thinkingOptionId, providerOptions: folded.options },
-      resolveAdapter({ provider: profile.provider, extendsOf: (id) => providers?.[id]?.extends }),
+      {
+        ...folded,
+        thinkingOptionId: profile.thinkingOptionId,
+        providerOptions: folded.options,
+      },
+      resolveAdapter({
+        provider: profile.provider,
+        extendsOf: (id) => providers?.[id]?.extends,
+      }),
     );
     return foldProfileSystemPrompt(
       { ...(converted as AgentProfile), options: providerOptions },
@@ -272,7 +298,10 @@ function foldConfigProfiles<T extends { agentProfiles?: AgentProfile[] }>(input:
 /** The config API boundary: the unchanged app reads profile options from `featureValues`. */
 export function toWireDaemonConfig(config: MutableDaemonConfig): MutableDaemonConfig {
   if (!config.agentProfiles) return config;
-  return { ...config, agentProfiles: config.agentProfiles.map(withLegacyProfileFeatureValues) };
+  return {
+    ...config,
+    agentProfiles: config.agentProfiles.map(withLegacyProfileFeatureValues),
+  };
 }
 
 function getValueAtPath(config: MutableDaemonConfig, path: string): unknown {
@@ -290,6 +319,11 @@ const RELOADABLE_PATHS = [
   "daemon.relay.requireProtectedSecurity",
   "daemon.mcp.enabled",
   "daemon.mcp.injectIntoAgents",
+  "daemon.tools.enabled",
+  "daemon.tools.groups.orchestration",
+  "daemon.tools.groups.schedules",
+  "daemon.tools.groups.changeRequests",
+  "daemon.tools.groups.browser",
   "daemon.usage.enabled",
   "daemon.browserTools.enabled",
   "daemon.hostnames",
@@ -319,6 +353,11 @@ const PERSISTED_TO_MUTABLE_PATH = new Map<string, string>([
   ["daemon.relay.requireProtectedSecurity", "relay.requireProtectedSecurity"],
   ["daemon.mcp.enabled", "mcp.enabled"],
   ["daemon.mcp.injectIntoAgents", "mcp.injectIntoAgents"],
+  ["daemon.tools.enabled", "tools.enabled"],
+  ["daemon.tools.groups.orchestration", "tools.groups.orchestration"],
+  ["daemon.tools.groups.schedules", "tools.groups.schedules"],
+  ["daemon.tools.groups.changeRequests", "tools.groups.changeRequests"],
+  ["daemon.tools.groups.browser", "tools.groups.browser"],
   ["daemon.usage.enabled", "usage.enabled"],
   ["daemon.browserTools.enabled", "browserTools.enabled"],
   ["daemon.hostnames", "hostnames"],
@@ -341,6 +380,17 @@ const PERSISTED_TO_MUTABLE_PATH = new Map<string, string>([
   ["agents.metadataGeneration", "metadataGeneration"],
   ["agents.skills.selection", "skills.selection"],
   ["pluginsEnabled", "pluginsEnabled"],
+]);
+
+// COMPAT(legacyToolsConfig): added in v0.18.2, remove after 2027-06-01.
+// Legacy mcp/browserTools paths mirror into daemon.tools on the mutable snapshot;
+// only report the persisted leaf that actually changed on disk during reload.
+const ALIASED_TOOL_RELOAD_PATHS = new Set<string>([
+  "daemon.mcp.enabled",
+  "daemon.mcp.injectIntoAgents",
+  "daemon.browserTools.enabled",
+  "daemon.tools.enabled",
+  "daemon.tools.groups.browser",
 ]);
 
 function pathBelongsTo(path: string, owner: string): boolean {
@@ -404,9 +454,101 @@ function pickMetadataGenerationPatch(
   return Object.keys(picked).length > 0 ? { metadataGeneration: picked } : {};
 }
 
+function mergePatchedToolGroups(
+  currentGroups: ReturnType<typeof resolveDaemonToolsFromMutableConfig>["groups"],
+  patch: Pick<SupportedMutableConfigPatch, "tools" | "browserTools">,
+) {
+  const patchGroups = patch.tools?.groups;
+  return {
+    orchestration: patchGroups?.orchestration ?? currentGroups.orchestration,
+    schedules: patchGroups?.schedules ?? currentGroups.schedules,
+    changeRequests: patchGroups?.changeRequests ?? currentGroups.changeRequests,
+    browser: patchGroups?.browser ?? patch.browserTools?.enabled ?? currentGroups.browser,
+  };
+}
+
+function syncToolsConfigOnMerged(
+  merged: MutableDaemonConfig,
+  current: MutableDaemonConfig,
+  patch: Pick<SupportedMutableConfigPatch, "tools" | "mcp" | "browserTools">,
+): void {
+  const hasToolsChange =
+    patch.tools !== undefined ||
+    patch.mcp?.injectIntoAgents !== undefined ||
+    patch.browserTools?.enabled !== undefined;
+  if (!hasToolsChange) return;
+  const currentTools = resolveDaemonToolsFromMutableConfig(current);
+  const nextTools = {
+    enabled: patch.tools?.enabled ?? patch.mcp?.injectIntoAgents ?? currentTools.enabled,
+    groups: mergePatchedToolGroups(currentTools.groups, patch),
+  };
+  merged.tools = nextTools;
+  // COMPAT(legacyToolsConfig): added in v0.18.2, keep legacy wire fields synced for older clients.
+  merged.mcp = { ...merged.mcp, injectIntoAgents: nextTools.enabled };
+  merged.browserTools = {
+    ...merged.browserTools,
+    enabled: nextTools.groups.browser,
+  };
+}
+
+function mergeToolsDaemonPatch(
+  next: NonNullable<PersistedConfig["daemon"]>,
+  patch: Pick<SupportedMutableConfigPatch, "tools" | "mcp" | "browserTools">,
+): void {
+  if (patch.tools !== undefined) {
+    next.tools = {
+      ...next.tools,
+      ...(patch.tools.enabled !== undefined ? { enabled: patch.tools.enabled } : {}),
+      ...(patch.tools.groups ? { groups: { ...next.tools?.groups, ...patch.tools.groups } } : {}),
+    };
+  }
+  // COMPAT(legacyToolsConfig): added in v0.18.2, remove after 2027-06-01.
+  if (patch.mcp?.injectIntoAgents !== undefined) {
+    next.mcp = { ...next.mcp, injectIntoAgents: patch.mcp.injectIntoAgents };
+    if (patch.tools?.enabled === undefined && next.tools !== undefined) {
+      next.tools = { ...next.tools, enabled: patch.mcp.injectIntoAgents };
+    }
+  }
+  // COMPAT(legacyToolsConfig): added in v0.18.2, remove after 2027-06-01.
+  if (patch.browserTools?.enabled !== undefined) {
+    next.browserTools = {
+      ...next.browserTools,
+      enabled: patch.browserTools.enabled,
+    };
+    if (patch.tools?.groups?.browser === undefined && next.tools?.groups?.browser !== undefined) {
+      next.tools = {
+        ...next.tools,
+        groups: { ...next.tools.groups, browser: patch.browserTools.enabled },
+      };
+    }
+  }
+}
+
+function pickToolsPatch(
+  tools: MutableDaemonConfigPatch["tools"],
+): Pick<SupportedMutableConfigPatch, "tools"> {
+  if (!tools) return {};
+  const groups: NonNullable<NonNullable<SupportedMutableConfigPatch["tools"]>["groups"]> = {
+    ...(tools.groups?.orchestration !== undefined
+      ? { orchestration: tools.groups.orchestration }
+      : {}),
+    ...(tools.groups?.schedules !== undefined ? { schedules: tools.groups.schedules } : {}),
+    ...(tools.groups?.changeRequests !== undefined
+      ? { changeRequests: tools.groups.changeRequests }
+      : {}),
+    ...(tools.groups?.browser !== undefined ? { browser: tools.groups.browser } : {}),
+  };
+  const picked: NonNullable<SupportedMutableConfigPatch["tools"]> = {
+    ...(tools.enabled !== undefined ? { enabled: tools.enabled } : {}),
+    ...(Object.keys(groups).length > 0 ? { groups } : {}),
+  };
+  return Object.keys(picked).length > 0 ? { tools: picked } : {};
+}
+
 function pickSupportedPatchFields(patch: MutableDaemonConfigPatch): SupportedMutableConfigPatch {
   return {
     ...pickRelayPatch(patch.relay),
+    ...pickToolsPatch(patch.tools),
     usage: patch.usage,
     ...(patch.mcp?.injectIntoAgents !== undefined
       ? { mcp: { injectIntoAgents: patch.mcp.injectIntoAgents } }
@@ -490,6 +632,10 @@ function withNormalizedProvidersShownModels(
   );
 }
 
+export interface DaemonPasswordReloadOwner {
+  reloadFromPersisted(persistedHash: string | undefined): { changed: boolean };
+}
+
 export class DaemonConfigStore {
   private mutations: Promise<unknown> = Promise.resolve();
   private current: MutableDaemonConfig;
@@ -502,6 +648,7 @@ export class DaemonConfigStore {
   private readonly reloadSource: DaemonConfigReloadSource | undefined;
   private readonly startupPersisted: PersistedConfig;
   private readonly speechOwner: SpeechSettingsOwner | undefined;
+  private passwordOwner?: DaemonPasswordReloadOwner;
   private listeners?: ReturnType<typeof createDaemonListeners>;
   private lastKnownPersisted: PersistedConfig;
 
@@ -524,7 +671,11 @@ export class DaemonConfigStore {
     this.startupPersisted = options.startupPersisted ?? loadPersistedConfig(paseoHome, this.logger);
     this.lastKnownPersisted = this.startupPersisted;
     this.current = MutableDaemonConfigSchema.parse({
-      ...foldConfigProfiles({ config: initial, providers: initial.providers, source: "stored" }),
+      ...foldConfigProfiles({
+        config: initial,
+        providers: initial.providers,
+        source: "stored",
+      }),
       relay: initial.relay ?? { enabled: true },
       ...this.readSpeech(this.startupPersisted),
     });
@@ -555,7 +706,10 @@ export class DaemonConfigStore {
   }
 
   private foldPatchProfiles<
-    T extends { agentProfiles?: AgentProfile[]; providers?: Record<string, ProviderOverride> },
+    T extends {
+      agentProfiles?: AgentProfile[];
+      providers?: Record<string, ProviderOverride>;
+    },
   >(submittedPatch: T): T {
     return foldConfigProfiles({
       config: submittedPatch,
@@ -580,6 +734,7 @@ export class DaemonConfigStore {
     const removedProviders = Array.from(new Set(removeProviders));
     const merged = deepMerge(this.current, configPatch);
     merged.providers = withNormalizedProvidersShownModels(merged.providers);
+    syncToolsConfigOnMerged(merged, this.current, patch);
     if (speechPatch !== undefined) Object.assign(merged, this.readPatchedSpeech(speechPatch));
     if (parsedPatch.skills?.selection !== undefined) {
       merged.skills = { selection: parsedPatch.skills.selection };
@@ -593,6 +748,7 @@ export class DaemonConfigStore {
         ),
       ),
     );
+    assertPluginsDisableAllowed(next);
 
     const configChanged = !isEqualValue(this.current, next);
 
@@ -654,6 +810,20 @@ export class DaemonConfigStore {
     this.listeners = listeners;
   }
 
+  public attachPasswordOwner(owner: DaemonPasswordReloadOwner): void {
+    this.passwordOwner = owner;
+  }
+
+  public persistAuthPasswordHash(hash: string | null): Promise<void> {
+    return this.enqueue(async () => {
+      const persisted = await loadPersistedConfigAsync(this.paseoHome, this.logger);
+      const nextPersisted = applyAuthPasswordHashToPersisted(persisted, hash);
+      const knownNext = applyAuthPasswordHashToPersisted(this.lastKnownPersisted, hash);
+      await savePersistedConfigAsync(this.paseoHome, nextPersisted, this.logger);
+      this.lastKnownPersisted = knownNext;
+    });
+  }
+
   public setTailscaleEnabled(
     enabled: boolean,
     localEndpoint: string | undefined,
@@ -670,7 +840,10 @@ export class DaemonConfigStore {
         confirmed,
       );
       if (change.confirmationRequired) {
-        return { confirmationRequired: true, ...listeners.status(localEndpoint) };
+        return {
+          confirmationRequired: true,
+          ...listeners.status(localEndpoint),
+        };
       }
       await savePersistedConfigAsync(
         this.paseoHome,
@@ -681,7 +854,10 @@ export class DaemonConfigStore {
         this.logger,
       );
       await change.apply();
-      return { confirmationRequired: false, ...listeners.status(localEndpoint) };
+      return {
+        confirmationRequired: false,
+        ...listeners.status(localEndpoint),
+      };
     });
   }
 
@@ -707,6 +883,7 @@ export class DaemonConfigStore {
       plugins: this.current.plugins,
       ...this.readSpeech(persisted),
     });
+    assertPluginsDisableAllowed(desired);
     const changedSinceLastApply = diffPaths(this.lastKnownPersisted, persisted);
     const overrideControlledPaths = compactOwnedPaths(
       changedSinceLastApply.filter((path) =>
@@ -716,6 +893,12 @@ export class DaemonConfigStore {
     );
     const appliedPaths: string[] = RELOADABLE_PATHS.filter((persistedPath) => {
       if (resolved.overrideControlledPaths.some((owner) => pathBelongsTo(persistedPath, owner))) {
+        return false;
+      }
+      if (
+        ALIASED_TOOL_RELOAD_PATHS.has(persistedPath) &&
+        !changedSinceLastApply.some((path) => pathBelongsTo(path, persistedPath))
+      ) {
         return false;
       }
       const mutablePath = PERSISTED_TO_MUTABLE_PATH.get(persistedPath);
@@ -729,9 +912,18 @@ export class DaemonConfigStore {
     });
     const listenChange = await this.listeners?.apply(resolved.listen ?? persisted.daemon?.listen);
     if (listenChange?.applied) appliedPaths.push("daemon.listen");
+    const passwordOverrideControlled = resolved.overrideControlledPaths.some((owner) =>
+      pathBelongsTo("daemon.auth.password", owner),
+    );
+    const passwordChange =
+      this.passwordOwner && !passwordOverrideControlled
+        ? this.passwordOwner.reloadFromPersisted(persisted.daemon?.auth?.password)
+        : null;
+    if (passwordChange?.changed) appliedPaths.push("daemon.auth.password");
     const restartRequiredPaths = compactOwnedPaths(
       diffPaths(this.startupPersisted, persisted).filter((path) => {
         if (path === "daemon.listen" && listenChange) return false;
+        if (this.passwordOwner && pathBelongsTo(path, "daemon.auth.password")) return false;
         if (path === "$schema" || path === "version") return false;
         if (RELOADABLE_PATHS.some((owner) => pathBelongsTo(path, owner))) return false;
         if (this.speechOwner && SPEECH_PERSISTED_PATHS.some((owner) => pathBelongsTo(path, owner)))
@@ -892,6 +1084,7 @@ export class DaemonConfigStore {
         patch,
         removeProviders,
         persistRelayEnabled: this.relayEnabledMutable,
+        pluginsBeforePatch: this.current.plugins ?? {},
       });
     const nextPersisted = merge(persisted);
     const knownNext = merge(this.lastKnownPersisted);
@@ -900,13 +1093,37 @@ export class DaemonConfigStore {
   }
 }
 
+function applyAuthPasswordHashToPersisted(
+  persisted: PersistedConfig,
+  hash: string | null,
+): PersistedConfig {
+  const nextDaemon: NonNullable<PersistedConfig["daemon"]> = {
+    ...persisted.daemon,
+  };
+  if (hash !== null) {
+    nextDaemon.auth = { ...nextDaemon.auth, password: hash };
+  } else if (nextDaemon.auth) {
+    const { password: _removed, ...restAuth } = nextDaemon.auth;
+    if (Object.keys(restAuth).length > 0) {
+      nextDaemon.auth = restAuth;
+    } else {
+      delete nextDaemon.auth;
+    }
+  }
+  const { daemon: _prevDaemon, ...restPersisted } = persisted;
+  return Object.keys(nextDaemon).length > 0
+    ? { ...restPersisted, daemon: nextDaemon }
+    : restPersisted;
+}
+
 function mergeMutablePatchIntoPersistedConfig(params: {
   persisted: PersistedConfig;
   patch: Omit<SupportedMutableConfigPatch, "removeProviders">;
   removeProviders: readonly string[];
   persistRelayEnabled: boolean;
+  pluginsBeforePatch: PluginSources;
 }): PersistedConfig {
-  const { persisted, patch, removeProviders, persistRelayEnabled } = params;
+  const { persisted, patch, removeProviders, persistRelayEnabled, pluginsBeforePatch } = params;
   const daemon = mergeMutableDaemonPatch(persisted.daemon, patch, persistRelayEnabled);
   const agents = mergeMutableAgentPatch(persisted.agents, patch, removeProviders);
   const withSpeech = patch.features
@@ -915,10 +1132,58 @@ function mergeMutablePatchIntoPersistedConfig(params: {
   return {
     ...withSpeech,
     ...(patch.pluginsEnabled !== undefined ? { pluginsEnabled: patch.pluginsEnabled } : {}),
-    ...(patch.plugins !== undefined ? { plugins: patch.plugins } : {}),
+    ...(patch.plugins !== undefined
+      ? {
+          plugins: applyChangedPluginEntries({
+            persisted: persisted.plugins,
+            before: pluginsBeforePatch,
+            after: patch.plugins,
+          }),
+        }
+      : {}),
     ...(daemon ? { daemon } : { daemon: undefined }),
     ...(agents ? { agents } : { agents: undefined }),
   } as PersistedConfig;
+}
+
+type PluginSources = NonNullable<MutableDaemonConfig["plugins"]>;
+
+function enabledRequiredPluginIds(plugins: MutableDaemonConfig["plugins"]): string[] {
+  return Object.entries(plugins ?? {})
+    .filter(([, source]) => source.enabled !== false && source.required === true)
+    .map(([pluginId]) => pluginId)
+    .sort((left, right) => left.localeCompare(right));
+}
+
+function assertPluginsDisableAllowed(
+  config: Pick<MutableDaemonConfig, "pluginsEnabled" | "plugins">,
+): void {
+  if (config.pluginsEnabled === true) return;
+  const requiredIds = enabledRequiredPluginIds(config.plugins);
+  if (requiredIds.length === 0) return;
+  throw new Error(
+    `Cannot disable plugins while required plugins are enabled: ${requiredIds.join(
+      ", ",
+    )}. Clear their required flag or disable them first.`,
+  );
+}
+
+// The daemon never reloads plugin entries from config.json, so its copy can be stale. Writing only
+// the entries this patch changed keeps entries other writers put on disk until the next restart.
+function applyChangedPluginEntries(params: {
+  persisted: PersistedConfig["plugins"];
+  before: PluginSources;
+  after: PluginSources;
+}): PluginSources {
+  const { persisted, before, after } = params;
+  const next: PluginSources = { ...persisted };
+  for (const [pluginId, source] of Object.entries(after)) {
+    if (!isEqualValue(before[pluginId], source)) next[pluginId] = source;
+  }
+  for (const pluginId of Object.keys(before)) {
+    if (!(pluginId in after)) delete next[pluginId];
+  }
+  return next;
 }
 
 function mergeMutableAgentPatch(
@@ -983,15 +1248,13 @@ function mergeMutableDaemonPatch(
     next.relay = { ...next.relay, enabled: patch.relay.enabled };
   }
   if (patch.relay?.requireProtectedSecurity !== undefined) {
-    next.relay = { ...next.relay, requireProtectedSecurity: patch.relay.requireProtectedSecurity };
+    next.relay = {
+      ...next.relay,
+      requireProtectedSecurity: patch.relay.requireProtectedSecurity,
+    };
   }
-  if (patch.mcp?.injectIntoAgents !== undefined) {
-    next.mcp = { ...next.mcp, injectIntoAgents: patch.mcp.injectIntoAgents };
-  }
+  mergeToolsDaemonPatch(next, patch);
   if (patch.usage) next.usage = patch.usage;
-  if (patch.browserTools?.enabled !== undefined) {
-    next.browserTools = { ...next.browserTools, enabled: patch.browserTools.enabled };
-  }
   if (patch.autoArchiveAfterMerge !== undefined) {
     next.autoArchiveAfterMerge = patch.autoArchiveAfterMerge;
   }

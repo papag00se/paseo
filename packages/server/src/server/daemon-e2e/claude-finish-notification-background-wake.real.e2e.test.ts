@@ -11,17 +11,26 @@ import { waitForFinishWatchCleanup } from "../test-utils/finish-watch.js";
 import { DaemonClient } from "../test-utils/daemon-client.js";
 import { createTestAgentClients } from "../test-utils/fake-agent-client.js";
 import { createTestPaseoDaemon } from "../test-utils/paseo-daemon.js";
+import { readLocalCredential } from "../local-credential.js";
 import { canRunRealProvider, createRealProviderClients } from "./real-provider-test-config.js";
 
 const CallToolResultSchema = z.object({
   structuredContent: z.object({ agentId: z.string() }),
 });
 
-async function createAgentAs(port: number, callerAgentId: string, args: Record<string, unknown>) {
+async function createAgentAs(
+  port: number,
+  paseoHome: string,
+  callerAgentId: string,
+  args: Record<string, unknown>,
+) {
   const url = new URL(`http://127.0.0.1:${port}/mcp/agents`);
   url.searchParams.set("callerAgentId", callerAgentId);
+  const token = readLocalCredential(paseoHome)!;
   const mcp = await experimental_createMCPClient({
-    transport: new StreamableHTTPClientTransport(url),
+    transport: new StreamableHTTPClientTransport(url, {
+      requestInit: { headers: { Authorization: `Bearer ${token}` } },
+    }),
   });
   try {
     const callTool = Reflect.get(mcp, "callTool").bind(mcp);
@@ -59,7 +68,9 @@ describe("daemon E2E (real claude) - finish notification across a background wak
       },
       logger,
     });
-    const client = new DaemonClient({ url: `ws://127.0.0.1:${daemon.port}/ws` });
+    const client = new DaemonClient({
+      url: `ws://127.0.0.1:${daemon.port}/ws`,
+    });
     const token = `FINAL_${Date.now().toString(36)}`;
 
     try {
@@ -70,7 +81,7 @@ describe("daemon E2E (real claude) - finish notification across a background wak
         title: "Finish caller",
         modeId: "full-access",
       });
-      const childId = await createAgentAs(daemon.port, caller.id, {
+      const childId = await createAgentAs(daemon.port, daemon.paseoHome, caller.id, {
         relationship: { kind: "subagent" },
         workspace: { kind: "current" },
         provider: "claude/haiku",

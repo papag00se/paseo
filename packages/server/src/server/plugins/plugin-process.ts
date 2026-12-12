@@ -1,6 +1,7 @@
 import { PluginAgentTools } from "./agent-tools.js";
 import { PluginHookHandlers } from "./lifecycle/index.js";
 import { evaluateBundle } from "./bundle-evaluator.js";
+import { safeParseSkippingUnknownVariants } from "@getpaseo/protocol/validation/unknown-variants";
 import {
   PluginProcessRequestSchema,
   TunnelEventSchema,
@@ -144,7 +145,11 @@ export function createPluginWorker(options: {
   let readySent = false;
   const providerConnections = new Map<
     string,
-    { connection: ProviderConnection; unsubscribe: () => void; closing?: Promise<void> }
+    {
+      connection: ProviderConnection;
+      unsubscribe: () => void;
+      closing?: Promise<void>;
+    }
   >();
   const pendingProviderConnections = new Map<string, { tombstoned: boolean }>();
   const installationRequests = new Map<string, AbortController>();
@@ -266,6 +271,13 @@ export function createPluginWorker(options: {
       typeof source.discover !== "function" ||
       !source.input ||
       typeof source.input.parseAsync !== "function" ||
+      (source.refresh !== undefined &&
+        source.refresh !== "automatic" &&
+        source.refresh !== "manual") ||
+      (source.cacheTtlMs !== undefined &&
+        (typeof source.cacheTtlMs !== "number" ||
+          !Number.isFinite(source.cacheTtlMs) ||
+          source.cacheTtlMs <= 0)) ||
       (source.providers !== undefined &&
         (!Array.isArray(source.providers) ||
           source.providers.some((provider) => typeof provider !== "string" || !provider.trim())))
@@ -298,7 +310,10 @@ export function createPluginWorker(options: {
       throw new Error("Plugin already registered a worktree manager");
     }
     worktreeManager = manager;
-    send({ type: "worktree_manager.changed", worktreeManager: worktreeManagerCapabilities() });
+    send({
+      type: "worktree_manager.changed",
+      worktreeManager: worktreeManagerCapabilities(),
+    });
     return () => {
       if (worktreeManager !== manager) return;
       worktreeManager = null;
@@ -350,7 +365,10 @@ export function createPluginWorker(options: {
     };
     tunnelProviders.set(id, registered);
     if (readySent && !stopping) {
-      send({ type: "tunnel_providers.changed", tunnelProviders: tunnelProviderCatalog() });
+      send({
+        type: "tunnel_providers.changed",
+        tunnelProviders: tunnelProviderCatalog(),
+      });
     }
     return () => {
       if (tunnelProviders.get(id) !== registered) return;
@@ -362,7 +380,10 @@ export function createPluginWorker(options: {
         }
       }
       if (readySent && !stopping) {
-        send({ type: "tunnel_providers.changed", tunnelProviders: tunnelProviderCatalog() });
+        send({
+          type: "tunnel_providers.changed",
+          tunnelProviders: tunnelProviderCatalog(),
+        });
       }
     };
   }
@@ -431,7 +452,10 @@ export function createPluginWorker(options: {
       return false;
     const controller = new AbortController();
     installationRequests.set(message.requestId, controller);
-    const context = { launch: message.request.launch, signal: controller.signal };
+    const context = {
+      launch: message.request.launch,
+      signal: controller.signal,
+    };
     const installedVersion =
       message.type === "provider.installation.check_updates"
         ? message.request.installedVersion
@@ -473,7 +497,11 @@ export function createPluginWorker(options: {
       .then(
         (output) => send({ type: "result", requestId: message.requestId, output }),
         (error) =>
-          send({ type: "error", requestId: message.requestId, error: describeError(error) }),
+          send({
+            type: "error",
+            requestId: message.requestId,
+            error: describeError(error),
+          }),
       )
       .finally(() => installationRequests.delete(message.requestId));
     return true;
@@ -512,7 +540,11 @@ export function createPluginWorker(options: {
         // An event kind this daemon does not know is dropped; a malformed event closes the connection.
         const parsed = parseProviderEvent(jsonTransportValue(event));
         if (!parsed) return;
-        send({ type: "provider.event", connectionId: message.connectionId, event: parsed });
+        send({
+          type: "provider.event",
+          connectionId: message.connectionId,
+          event: parsed,
+        });
       } catch (error) {
         providerConnections.delete(message.connectionId);
         unsubscribe();
@@ -560,7 +592,11 @@ export function createPluginWorker(options: {
         await current.connection.close();
         send({ type: "provider.closed", connectionId });
       } catch (error) {
-        send({ type: "provider.closed", connectionId, error: describeError(error) });
+        send({
+          type: "provider.closed",
+          connectionId,
+          error: describeError(error),
+        });
       } finally {
         providerConnections.delete(connectionId);
       }
@@ -621,6 +657,8 @@ export function createPluginWorker(options: {
           label: source.label,
           provider: source.provider,
           providers: source.providers ? [...source.providers] : undefined,
+          refresh: source.refresh,
+          cacheTtlMs: source.cacheTtlMs,
           icon: source.icon
             ? await readPluginProviderIcon(message.pluginDirectory, source.icon)
             : undefined,
@@ -649,7 +687,7 @@ export function createPluginWorker(options: {
       .catch((error) => console.error("Plugin API cleanup failed", error));
     hooks.close();
     agentTools.close();
-    subscriptions.releaseAll();
+    const releaseSubscriptions = subscriptions.releaseAll();
     for (const pending of pendingProviderConnections.values()) pending.tombstoned = true;
     for (const request of installationRequests.values())
       request.abort(new Error("Plugin is stopping"));
@@ -676,6 +714,7 @@ export function createPluginWorker(options: {
       console.error("Plugin cleanup failed", error);
     }
     await Promise.all([...providerConnections.keys()].map(closeProviderConnection));
+    await releaseSubscriptions;
     await releaseApi;
     await daemonClient?.close().catch(() => undefined);
     await sendAndWait({ type: "paseo_close" });
@@ -696,7 +735,12 @@ export function createPluginWorker(options: {
       return jsonTransportValue(await source.fetch(input));
     })().then(
       (output) => send({ type: "result", requestId: message.requestId, output }),
-      (error) => send({ type: "error", requestId: message.requestId, error: describeError(error) }),
+      (error) =>
+        send({
+          type: "error",
+          requestId: message.requestId,
+          error: describeError(error),
+        }),
     );
   }
 
@@ -715,7 +759,11 @@ export function createPluginWorker(options: {
       message.type === "tunnel.status" ||
       message.type === "subscribe"
     ) {
-      send({ type: "error", requestId: message.requestId, error: "Plugin is stopping" });
+      send({
+        type: "error",
+        requestId: message.requestId,
+        error: "Plugin is stopping",
+      });
     } else if (message.type === "tunnel.open") {
       send({
         type: "tunnel.closed",
@@ -760,11 +808,22 @@ export function createPluginWorker(options: {
     }
     if (message.type === "tool.call") {
       if (!paseo) {
-        send({ type: "error", requestId: message.requestId, error: "Plugin API unavailable" });
+        send({
+          type: "error",
+          requestId: message.requestId,
+          error: "Plugin API unavailable",
+        });
         return true;
       }
       void agentTools
-        .call(message.requestId, message.agent, message.name, message.input, paseo)
+        .call({
+          requestId: message.requestId,
+          agent: message.agent,
+          name: message.name,
+          input: message.input,
+          paseo,
+          notifications,
+        })
         .then((output) =>
           send({
             type: "result",
@@ -773,7 +832,11 @@ export function createPluginWorker(options: {
           }),
         )
         .catch((error) =>
-          send({ type: "error", requestId: message.requestId, error: describeError(error) }),
+          send({
+            type: "error",
+            requestId: message.requestId,
+            error: describeError(error),
+          }),
         );
       return true;
     }
@@ -785,7 +848,12 @@ export function createPluginWorker(options: {
   ): void {
     if (message.type === "unsubscribe") subscriptions.release(message.subscriptionId);
     else if (paseo) subscriptions.start(message, paseo);
-    else send({ type: "error", requestId: message.requestId, error: "Plugin API unavailable" });
+    else
+      send({
+        type: "error",
+        requestId: message.requestId,
+        error: "Plugin API unavailable",
+      });
   }
 
   /** Handles a provider's status, catalogue key and installation requests; false for others. */
@@ -809,7 +877,11 @@ export function createPluginWorker(options: {
         const output = ProviderStatusSchema.parse(await provider.status(message.request));
         send({ type: "result", requestId: message.requestId, output });
       })().catch((error) =>
-        send({ type: "error", requestId: message.requestId, error: describeError(error) }),
+        send({
+          type: "error",
+          requestId: message.requestId,
+          error: describeError(error),
+        }),
       );
       return true;
     }
@@ -822,7 +894,11 @@ export function createPluginWorker(options: {
           throw new Error("Invalid catalogue key");
         send({ type: "result", requestId: message.requestId, output });
       })().catch((error) =>
-        send({ type: "error", requestId: message.requestId, error: describeError(error) }),
+        send({
+          type: "error",
+          requestId: message.requestId,
+          error: describeError(error),
+        }),
       );
       return true;
     }
@@ -885,7 +961,10 @@ export function createPluginWorker(options: {
   function handleMessage(rawMessage: unknown): void {
     const parsed = PluginProcessRequestSchema.safeParse(rawMessage);
     if (!parsed.success) {
-      const value = rawMessage as { connectionId?: unknown; acceptanceId?: unknown } | null;
+      const value = rawMessage as {
+        connectionId?: unknown;
+        acceptanceId?: unknown;
+      } | null;
       if (
         value &&
         typeof value.connectionId === "string" &&
@@ -900,7 +979,10 @@ export function createPluginWorker(options: {
         void closeProviderConnection(value.connectionId);
         return;
       }
-      send({ type: "fatal", error: `Invalid plugin process request: ${parsed.error.message}` });
+      send({
+        type: "fatal",
+        error: `Invalid plugin process request: ${parsed.error.message}`,
+      });
       void shutdown();
       return;
     }
@@ -971,7 +1053,11 @@ export function createPluginWorker(options: {
       .then(
         (output) => send({ type: "result", requestId: message.requestId, output }),
         (error) =>
-          send({ type: "error", requestId: message.requestId, error: describeError(error) }),
+          send({
+            type: "error",
+            requestId: message.requestId,
+            error: describeError(error),
+          }),
       );
   }
   channel.onMessage(handleMessage);
@@ -994,10 +1080,18 @@ export function createPluginWorker(options: {
       }
       void hooks.invoke(message.requestId, message.name, message.input, paseo).then(
         (output) => {
-          return send({ type: "result", requestId: message.requestId, output });
+          return send({
+            type: "result",
+            requestId: message.requestId,
+            output,
+          });
         },
         (error) => {
-          return send({ type: "error", requestId: message.requestId, error: describeError(error) });
+          return send({
+            type: "error",
+            requestId: message.requestId,
+            error: describeError(error),
+          });
         },
       );
       return;
@@ -1010,11 +1104,11 @@ export function createPluginWorker(options: {
     return message.type === "hook" || message.type === "hook.cancel";
   }
 
-  function isWorktreeMessage(
-    message: PluginProcessRequest,
-  ): message is Extract<
+  function isWorktreeMessage(message: PluginProcessRequest): message is Extract<
     PluginProcessRequest,
-    { type: "worktree.create" | "worktree.remove" | "worktree.restore" | "worktree.cancel" }
+    {
+      type: "worktree.create" | "worktree.remove" | "worktree.restore" | "worktree.cancel";
+    }
   > {
     return (
       message.type === "worktree.create" ||
@@ -1027,7 +1121,9 @@ export function createPluginWorker(options: {
   function handleWorktreeMessage(
     message: Extract<
       PluginProcessRequest,
-      { type: "worktree.create" | "worktree.remove" | "worktree.restore" | "worktree.cancel" }
+      {
+        type: "worktree.create" | "worktree.remove" | "worktree.restore" | "worktree.cancel";
+      }
     >,
   ): void {
     if (message.type === "worktree.cancel") {
@@ -1087,16 +1183,20 @@ export function createPluginWorker(options: {
       .then(
         (output) => send({ type: "result", requestId: message.requestId, output }),
         (error) =>
-          send({ type: "error", requestId: message.requestId, error: describeError(error) }),
+          send({
+            type: "error",
+            requestId: message.requestId,
+            error: describeError(error),
+          }),
       )
       .finally(() => worktreeRequests.delete(message.requestId));
   }
 
-  function isTunnelMessage(
-    message: PluginProcessRequest,
-  ): message is Extract<
+  function isTunnelMessage(message: PluginProcessRequest): message is Extract<
     PluginProcessRequest,
-    { type: "tunnel.status" | "tunnel.status.cancel" | "tunnel.open" | "tunnel.close" }
+    {
+      type: "tunnel.status" | "tunnel.status.cancel" | "tunnel.open" | "tunnel.close";
+    }
   > {
     return (
       message.type === "tunnel.status" ||
@@ -1109,7 +1209,9 @@ export function createPluginWorker(options: {
   function handleTunnelMessage(
     message: Extract<
       PluginProcessRequest,
-      { type: "tunnel.status" | "tunnel.status.cancel" | "tunnel.open" | "tunnel.close" }
+      {
+        type: "tunnel.status" | "tunnel.status.cancel" | "tunnel.open" | "tunnel.close";
+      }
     >,
   ): void {
     if (message.type === "tunnel.status.cancel") {
@@ -1173,11 +1275,19 @@ export function createPluginWorker(options: {
           ) {
             throw new Error(`Tunnel provider ${provider.id} installUrl must be an http(s) URL`);
           }
-          send({ type: "result", requestId: message.requestId, output: parsed });
+          send({
+            type: "result",
+            requestId: message.requestId,
+            output: parsed,
+          });
           return undefined;
         })
         .catch((error) => {
-          send({ type: "error", requestId: message.requestId, error: describeError(error) });
+          send({
+            type: "error",
+            requestId: message.requestId,
+            error: describeError(error),
+          });
           return undefined;
         })
         .finally(() => {
@@ -1205,7 +1315,20 @@ export function createPluginWorker(options: {
     const report = (rawEvent: unknown) => {
       if (settled) return;
       try {
-        const event = TunnelEventSchema.parse(jsonTransportValue(rawEvent));
+        const parsed = safeParseSkippingUnknownVariants(
+          TunnelEventSchema,
+          jsonTransportValue(rawEvent),
+        );
+        if (!parsed.success) {
+          if (parsed.unknownVariant) {
+            console.warn(
+              `[Plugins] Tunnel provider ${provider.id} emitted unsupported event variant; ignoring`,
+            );
+            return;
+          }
+          throw parsed.error;
+        }
+        const event = parsed.data;
         if (event.type === "ready" && !isHttpUrl(event.url)) {
           throw new Error(`Tunnel provider ${provider.id} reported invalid URL: ${event.url}`);
         }
@@ -1284,7 +1407,10 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
     if (!worker && parsed.success && parsed.data.type === "initialize") {
       try {
         initializeEnvironmentProxy();
-        worker = createPluginWorker({ channel, contribute: evaluateBundle(parsed.data.bundle) });
+        worker = createPluginWorker({
+          channel,
+          contribute: evaluateBundle(parsed.data.bundle),
+        });
       } catch (error) {
         channel.send({ type: "fatal", error: describeError(error) });
         return;
