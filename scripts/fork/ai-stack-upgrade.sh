@@ -3,7 +3,7 @@
 #
 #   ChatGPT desktop  openai-codex-desktop (Omarchy repo) -> via `omarchy update` only (no partial upgrades)
 #   Claude desktop   claude-desktop (Omarchy repo)       -> same
-#   Codex, Pi, Claude CLIs  mise-managed "latest"        -> mise upgrade
+#   Codex, Pi, Claude CLIs  pacman packages              -> via `omarchy update` only
 #   Pi               extensions + model catalogs         -> pi update --extensions / --models
 #   Model choices    newest of each Claude/Codex family -> curated Paseo lists, without a restart
 #   Defaults         Claude/Pi: Opus; Codex: Terra      -> refreshed from full catalogs
@@ -43,11 +43,12 @@ run() { # run <label> <command...>
 }
 
 # --- Desktop apps (Omarchy repo) ---------------------------------------------
-step "Desktop apps (ChatGPT, Claude)"
+step "Desktop apps and AI CLIs (Omarchy packages)"
 declare -A DESKTOP_PROC=(
   [openai-codex-desktop]='^/usr/lib/chatgpt/ChatGPT( |$)'
   [claude-desktop]='^/usr/lib/claude-desktop/claude-desktop( |$)'
 )
+CLI_PKGS=(openai-codex pi-coding-agent claude-code)
 declare -A desktop_before=()
 updates=$(checkupdates 2>/dev/null || true)
 pending=()
@@ -59,6 +60,14 @@ for pkg in "${!DESKTOP_PROC[@]}"; do
     echo "Update available: $line"; pending+=("$line")
   else
     echo "Up to date: $pkg ${desktop_before[$pkg]}"
+  fi
+done
+for pkg in "${CLI_PKGS[@]}"; do
+  if ! pacman -Q "$pkg" >/dev/null 2>&1; then
+    warn "$pkg is not installed (Omarchy menu > Install > AI)."
+    failed+=("$pkg missing")
+  elif line=$(grep -E "^$pkg " <<<"$updates") && [[ -n $line ]]; then
+    echo "CLI update available: $line"; pending+=("$line")
   fi
 done
 if (( ${#pending[@]} )); then
@@ -73,7 +82,7 @@ if (( ${#pending[@]} )); then
         notes+=("$pkg was updated while running: quit it (Ctrl+Q) and relaunch to use the new version")
     done
   else
-    notes+=("Desktop app updates skipped: ${pending[*]}")
+    notes+=("Package updates skipped: ${pending[*]}")
   fi
 fi
 if aur=$(yay -Qua 2>/dev/null | grep -E '^codex-app-bin ') && [[ -n $aur ]]; then
@@ -81,12 +90,10 @@ if aur=$(yay -Qua 2>/dev/null | grep -E '^codex-app-bin ') && [[ -n $aur ]]; the
 fi
 
 # --- Codex CLI + Pi binaries -------------------------------------------------
-step "Codex, Pi and Claude CLIs (mise)"
+step "Codex, Pi and Claude CLIs (updated by omarchy update)"
 versions() { echo "codex $(codex --version 2>/dev/null | awk '{print $NF}'), pi $(pi --version 2>/dev/null), claude $(claude --version 2>/dev/null | awk '{print $1}')"; }
-echo "Before: $(versions)"
-run "mise upgrade codex pi claude" mise upgrade codex pi claude
 hash -r
-echo "After:  $(versions)"
+echo "Installed: $(versions)"
 
 # --- Pi extensions + model catalogs -----------------------------------------
 step "Pi extensions and model catalogs"
@@ -116,8 +123,8 @@ run "refresh curated models" "$CURATE_MODELS" --apply
 
 # --- OmniRoute ---------------------------------------------------------------
 step "OmniRoute (patched image)"
-if [[ -x $OMNIROUTE_UPDATE ]]; then
-  run "OmniRoute update" "$OMNIROUTE_UPDATE"
+if [[ -f $OMNIROUTE_UPDATE ]]; then
+  run "OmniRoute update" bash "$OMNIROUTE_UPDATE"
 else
   warn "Missing $OMNIROUTE_UPDATE"
   failed+=("OmniRoute update (script missing)")
