@@ -1,5 +1,4 @@
-import { readFile } from "node:fs/promises";
-import { readPiTranscript, type PiTranscript } from "./transcript.js";
+import { openPiTranscript, type PiTranscriptStream } from "./transcript.js";
 import type { ChildProcessWithoutNullStreams } from "node:child_process";
 import type { Logger } from "pino";
 
@@ -194,11 +193,11 @@ class PiCliRuntimeSession implements PiRuntimeSession {
     return (await this.request({ type: "get_state" })) as PiSessionState;
   }
 
-  async getHistory(): Promise<PiTranscript> {
+  async getHistory(): Promise<PiTranscriptStream> {
     const state = await this.getState();
     if (!state.sessionFile) throw new Error("Pi history requires a persisted session file");
     try {
-      return readPiTranscript(await readFile(state.sessionFile, "utf8"));
+      return await openPiTranscript(state.sessionFile);
     } catch (error) {
       // Pi does not create the file until the first conversation message is saved.
       if (
@@ -208,7 +207,7 @@ class PiCliRuntimeSession implements PiRuntimeSession {
         "code" in error &&
         error.code === "ENOENT"
       )
-        return { messages: [], userEntries: [] };
+        return { messages: emptyMessages(), userEntries: [] };
       throw error;
     }
   }
@@ -319,3 +318,5 @@ class PiCliRuntimeSession implements PiRuntimeSession {
     }
   }
 }
+
+async function* emptyMessages(): AsyncGenerator<never> {}
